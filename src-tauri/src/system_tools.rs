@@ -96,24 +96,44 @@ pub fn is_elevated() -> bool {
     check_is_elevated()
 }
 
+#[cfg(windows)]
 #[tauri::command]
 pub fn restart_as_admin(app: tauri::AppHandle) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
     let exe = std::env::current_exe().map_err(|e| format!("Не найден путь к программе: {e}"))?;
-    let exe_str = exe.to_string_lossy().replace('\'', "''");
-    let status = silent_command("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!("Start-Process -FilePath '{exe_str}' -Verb RunAs"),
-        ])
-        .status()
-        .map_err(|e| format!("Не удалось запросить права администратора: {e}"))?;
-    if status.success() {
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = exe
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+
+    if hinst.0 as isize > 32 {
         app.exit(0);
         Ok(())
     } else {
         Err("Запрос прав администратора был отменён.".to_string())
     }
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+pub fn restart_as_admin(_app: tauri::AppHandle) -> Result<(), String> {
+    Err("Не поддерживается на этой платформе.".to_string())
 }
 
 #[tauri::command]

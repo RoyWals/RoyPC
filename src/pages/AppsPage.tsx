@@ -224,7 +224,7 @@ export function AppsPage() {
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Поиск программ: Steam, LibreOffice, Happ, Discord..."
+            placeholder="Поиск программ: Steam, LibreOffice, Happ, DuckDuckGo, Discord..."
             className="w-full rounded-xl border border-white/10 bg-[#0D0C14] py-2.5 pl-10 pr-4 text-sm text-white placeholder-zinc-500 outline-none transition focus:border-violet-500/60"
           />
         </div>

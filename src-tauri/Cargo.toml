@@ -1,6 +1,6 @@
 [package]
 name = "roypc"
-version = "1.0.0"
+version = "1.0.1"
 description = "RoyPC — лёгкий центр приложений, мониторинга и игрового оверлея от RoyWals Studios"
 authors = ["RoyWals Studios"]
 edition = "2021"
@@ -46,5 +46,4 @@ windows = { version = "0.58", features = [
 panic = "abort"
 codegen-units = 1
 lto = true
-opt-level = "s"
-strip = true
+opt-level = 3

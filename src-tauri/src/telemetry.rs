@@ -100,18 +100,19 @@ fn detect_gpu_static() -> (String, Option<f64>) {
                 }
             }
 
-            if let Ok(out) = silent_command("powershell")
-                .args([
-                    "-NoProfile",
-                    "-Command",
-                    "(Get-CimInstance Win32_VideoController | Select-Object -First 1 -ExpandProperty Name)",
-                ])
-                .output()
+            #[cfg(windows)]
             {
-                if out.status.success() {
-                    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !name.is_empty() {
-                        return (name, None);
+                use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+                use winreg::RegKey;
+                if let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(
+                    r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002b10318}\0000",
+                    KEY_READ,
+                ) {
+                    if let Ok(desc) = key.get_value::<String, _>("DriverDesc") {
+                        let trimmed = desc.trim().to_string();
+                        if !trimmed.is_empty() {
+                            return (trimmed, None);
+                        }
                     }
                 }
             }
@@ -147,38 +148,12 @@ fn query_nvidia_live() -> (Option<f32>, Option<f32>, Option<f64>, Option<f64>) {
     (None, None, None, None)
 }
 
-fn query_cpu_temp_optional() -> Option<f32> {
-    // Only works cleanly on supported boards or when elevated; never blocks or fails loudly
-    let out = silent_command("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "try { $t = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction Stop | Select-Object -First 1 -ExpandProperty CurrentTemperature; if ($t) { [math]::Round(($t / 10) - 273.15, 1) } } catch {}",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let val = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .replace(',', ".")
-        .parse::<f32>()
-        .ok()?;
-    if val > 10.0 && val < 120.0 {
-        Some(val)
-    } else {
-        None
-    }
-}
-
 pub fn spawn_telemetry_loop(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut sys = System::new_all();
         let mut disks = Disks::new_with_refreshed_list();
         let mut networks = Networks::new_with_refreshed_list();
         let mut tick_count: u64 = 0;
-        let mut cached_cpu_temp: Option<f32> = None;
 
         loop {
             tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -199,9 +174,6 @@ pub fn spawn_telemetry_loop(app: AppHandle) {
             networks.refresh(true);
             if tick_count % 5 == 0 {
                 disks.refresh(true);
-            }
-            if tick_count % 4 == 0 {
-                cached_cpu_temp = query_cpu_temp_optional();
             }
             tick_count = tick_count.wrapping_add(1);
 
@@ -276,7 +248,7 @@ pub fn spawn_telemetry_loop(app: AppHandle) {
             let snapshot = TelemetrySnapshot {
                 cpu_percent: (cpu_percent * 10.0).round() / 10.0,
                 cpu_cores,
-                cpu_temp_c: cached_cpu_temp,
+                cpu_temp_c: None,
                 gpu_percent,
                 gpu_temp_c,
                 gpu_vram_used_mb,
