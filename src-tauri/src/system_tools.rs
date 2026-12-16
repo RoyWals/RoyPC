@@ -666,8 +666,17 @@ pub fn start_shutdown_on_download_done(
             }
             networks.refresh(true);
             let mut down_bytes = 0u64;
-            for (_name, data) in &networks {
-                down_bytes = down_bytes.saturating_add(data.received());
+            let mut phys_count = 0usize;
+            for (name, data) in &networks {
+                if !crate::telemetry::is_virtual_network_iface(name) {
+                    down_bytes = down_bytes.saturating_add(data.received());
+                    phys_count += 1;
+                }
+            }
+            if phys_count == 0 {
+                for (_name, data) in &networks {
+                    down_bytes = down_bytes.saturating_add(data.received());
+                }
             }
             let down_kbps = (down_bytes as f64) / 1024.0;
 

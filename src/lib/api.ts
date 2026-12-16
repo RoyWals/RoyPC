@@ -302,6 +302,7 @@ export const api = {
   updateAllApps: (appIds: string[]) =>
     invoke<number>('update_all_apps', { appIds }),
   uninstallApp: (appId: string) => invoke<void>('uninstall_app', { appId }),
+  cancelActiveAppAction: () => invoke<void>('cancel_active_app_action'),
   openDownloadsFolder: () => invoke<void>('open_downloads_folder'),
   wasStartedMinimized: () => invoke<boolean>('was_started_minimized'),
   getAppVersion: async () => {

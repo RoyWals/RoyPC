@@ -285,11 +285,20 @@ export function AppsPage({
                       </div>
                     ) : (
                       <div>
-                        <div className="mb-1 flex items-center justify-between text-[11px] text-violet-300">
-                          <span>{prog.message}</span>
-                          {prog.percent != null && (
-                            <span>{prog.percent}%</span>
-                          )}
+                        <div className="mb-1 flex items-center justify-between gap-2 text-[11px] text-violet-300">
+                          <span className="truncate">{prog.message}</span>
+                          <div className="flex shrink-0 items-center gap-2">
+                            {prog.percent != null && <span>{prog.percent}%</span>}
+                            {isActive && (
+                              <button
+                                onClick={() => api.cancelActiveAppAction()}
+                                className="rounded px-1.5 py-0.5 text-[10px] font-semibold text-rose-300 hover:bg-rose-500/20"
+                                title="Прервать текущую операцию"
+                              >
+                                Прервать
+                              </button>
+                            )}
+                          </div>
                         </div>
                         <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
                           <div

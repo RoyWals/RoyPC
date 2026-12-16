@@ -53,7 +53,7 @@ const NAV_ITEMS: { id: NavTab; label: string; icon: typeof LayoutGrid }[] = [
 
 export function MainShell() {
   const [tab, setTab] = useState<NavTab>('games');
-  const [appVersion, setAppVersion] = useState('1.3.0');
+  const [appVersion, setAppVersion] = useState('1.3.1');
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [dismissedGpuAlert, setDismissedGpuAlert] = useState(false);
   const [dismissedDiskAlert, setDismissedDiskAlert] = useState(false);

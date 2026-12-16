@@ -251,6 +251,7 @@ pub fn run() {
             apps::update_app,
             apps::update_all_apps,
             apps::uninstall_app,
+            apps::cancel_active_app_action,
             apps::open_downloads_folder,
             games::scan_game_library,
             games::launch_game,

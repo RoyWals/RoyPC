@@ -1,12 +1,33 @@
 use futures_util::StreamExt;
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
 use winreg::RegKey;
+
+static ACTIVE_CHILD_PID: Lazy<Mutex<Option<u32>>> = Lazy::new(|| Mutex::new(None));
+static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+pub fn cancel_active_app_action() {
+    CANCEL_REQUESTED.store(true, Ordering::SeqCst);
+    if let Ok(mut guard) = ACTIVE_CHILD_PID.lock() {
+        if let Some(pid) = guard.take() {
+            let mut sys = sysinfo::System::new();
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+            if let Some(p) = sys.process(sysinfo::Pid::from_u32(pid)) {
+                let _ = p.kill();
+            }
+        }
+    }
+}
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -578,6 +599,20 @@ async fn resolve_github_asset(
     Ok((asset.browser_download_url, asset.name))
 }
 
+fn parse_winget_percent(line: &str) -> Option<u8> {
+    let pct_pos = line.find('%')?;
+    let prefix = line[..pct_pos].trim_end();
+    let digits: String = prefix
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    digits.parse::<u8>().ok().map(|v| v.min(100))
+}
+
 async fn run_winget_action(
     app: &AppHandle,
     app_id: &str,
@@ -590,57 +625,257 @@ async fn run_winget_action(
         _ => "Установка",
     };
 
+    CANCEL_REQUESTED.store(false, Ordering::SeqCst);
+
     emit_progress(
         app,
         app_id,
         "working",
-        Some(25),
-        &format!("{verb} программы..."),
+        Some(10),
+        &format!("Подготовка ({})...", verb.to_lowercase()),
         None,
         false,
     );
 
     let wid = winget_id.to_string();
     let act = action.to_string();
-    let output = tokio::task::spawn_blocking(move || {
-        let mut args = vec![act.as_str(), "--id", wid.as_str(), "--exact", "--silent"];
+    let app_clone = app.clone();
+    let app_id_clone = app_id.to_string();
+
+    let result = tokio::task::spawn_blocking(move || -> Result<(), (String, bool)> {
+        let mut args = vec![
+            act.as_str(),
+            "--id",
+            wid.as_str(),
+            "--exact",
+            "--silent",
+            "--disable-interactivity",
+        ];
         if act != "uninstall" {
             args.push("--accept-package-agreements");
             args.push("--accept-source-agreements");
         }
-        silent_command("winget").args(&args).output()
+
+        let mut child = silent_command("winget")
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| (format!("Не удалось запустить системный установщик: {e}"), false))?;
+
+        let pid = child.id();
+        if let Ok(mut guard) = ACTIVE_CHILD_PID.lock() {
+            *guard = Some(pid);
+        }
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let tx_err = tx.clone();
+
+        let stdout_handle = std::thread::spawn(move || {
+            let mut acc = String::new();
+            if let Some(mut out) = stdout {
+                let mut buf = [0u8; 512];
+                let mut line_buf = Vec::new();
+                while let Ok(n) = out.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    for &b in &buf[..n] {
+                        if b == b'\r' || b == b'\n' {
+                            if !line_buf.is_empty() {
+                                let s = String::from_utf8_lossy(&line_buf).trim().to_string();
+                                line_buf.clear();
+                                if !s.is_empty() {
+                                    acc.push_str(&s);
+                                    acc.push('\n');
+                                    let _ = tx.send(s);
+                                }
+                            }
+                        } else {
+                            line_buf.push(b);
+                        }
+                    }
+                }
+            }
+            acc
+        });
+
+        let stderr_handle = std::thread::spawn(move || {
+            let mut acc = String::new();
+            if let Some(mut err) = stderr {
+                let mut buf = String::new();
+                let _ = err.read_to_string(&mut buf);
+                for line in buf.lines() {
+                    let s = line.trim().to_string();
+                    if !s.is_empty() {
+                        acc.push_str(&s);
+                        acc.push('\n');
+                        let _ = tx_err.send(s);
+                    }
+                }
+            }
+            acc
+        });
+
+        let start = Instant::now();
+        let mut last_pct: u8 = 12;
+        let mut last_stage = "working";
+        let mut timed_out = false;
+
+        loop {
+            if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(600) {
+                timed_out = true;
+                let _ = child.kill();
+                break;
+            }
+
+            while let Ok(line) = rx.try_recv() {
+                let lower = line.to_lowercase();
+                if let Some(raw_pct) = parse_winget_percent(&line) {
+                    let mapped = 15 + ((raw_pct as u16 * 60) / 100) as u8;
+                    if mapped > last_pct {
+                        last_pct = mapped;
+                        last_stage = "downloading";
+                        emit_progress(
+                            &app_clone,
+                            &app_id_clone,
+                            "downloading",
+                            Some(last_pct),
+                            &format!("Скачивание... {raw_pct}%"),
+                            None,
+                            false,
+                        );
+                    }
+                } else if lower.contains("скачиван") || lower.contains("downloading") {
+                    last_pct = last_pct.max(22);
+                    last_stage = "downloading";
+                    emit_progress(
+                        &app_clone,
+                        &app_id_clone,
+                        "downloading",
+                        Some(last_pct),
+                        "Скачивание установщика...",
+                        None,
+                        false,
+                    );
+                } else if lower.contains("проверк")
+                    || lower.contains("verif")
+                    || lower.contains("hash")
+                {
+                    last_pct = last_pct.max(78);
+                    last_stage = "working";
+                    emit_progress(
+                        &app_clone,
+                        &app_id_clone,
+                        "working",
+                        Some(last_pct),
+                        "Проверка файла...",
+                        None,
+                        false,
+                    );
+                } else if lower.contains("установк")
+                    || lower.contains("starting package install")
+                    || lower.contains("installing")
+                {
+                    last_pct = last_pct.max(86);
+                    last_stage = "installing";
+                    emit_progress(
+                        &app_clone,
+                        &app_id_clone,
+                        "installing",
+                        Some(last_pct),
+                        "Установка... (если мигает окно UAC — подтвердите)",
+                        None,
+                        false,
+                    );
+                } else if lower.contains("удален") || lower.contains("uninstall") {
+                    last_pct = last_pct.max(60);
+                    last_stage = "working";
+                    emit_progress(
+                        &app_clone,
+                        &app_id_clone,
+                        "working",
+                        Some(last_pct),
+                        "Удаление программы...",
+                        None,
+                        false,
+                    );
+                } else if last_stage == "downloading" && (lower.contains("mb") || lower.contains("kb") || lower.contains("мб")) {
+                    last_pct = (last_pct + 2).min(74);
+                    emit_progress(
+                        &app_clone,
+                        &app_id_clone,
+                        "downloading",
+                        Some(last_pct),
+                        "Скачивание установщика...",
+                        None,
+                        false,
+                    );
+                }
+            }
+
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(180)),
+                Err(_) => break,
+            }
+        }
+
+        let status = child.wait();
+        let out_str = stdout_handle.join().unwrap_or_default();
+        let err_str = stderr_handle.join().unwrap_or_default();
+
+        if let Ok(mut guard) = ACTIVE_CHILD_PID.lock() {
+            if *guard == Some(pid) {
+                *guard = None;
+            }
+        }
+
+        if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+            return Err(("Операция отменена.".to_string(), false));
+        }
+        if timed_out {
+            return Err((
+                "Время ожидания истекло (10 мин). Попробуйте повторить позже.".to_string(),
+                false,
+            ));
+        }
+
+        match status {
+            Ok(st) if st.success() => Ok(()),
+            _ => {
+                let combined = format!("{out_str}\n{err_str}");
+                let vpn = is_network_blocked_error(&combined);
+                let friendly = if vpn {
+                    "Не удалось подключиться к серверу загрузки — возможно, нужен VPN.".to_string()
+                } else if combined.contains("No applicable update found") {
+                    "Уже установлена актуальная версия.".to_string()
+                } else {
+                    format!("{verb} не завершилось. Попробуйте ещё раз или закройте программу перед действием.")
+                };
+                Err((friendly, vpn))
+            }
+        }
     })
     .await
-    .map_err(|e| format!("Внутренняя ошибка: {e}"))?
-    .map_err(|e| format!("Не удалось запустить системный установщик: {e}"))?;
+    .map_err(|e| format!("Внутренняя ошибка: {e}"))?;
 
-    if output.status.success() {
-        emit_progress(
-            app,
-            app_id,
-            "done",
-            Some(100),
-            "Готово!",
-            None,
-            false,
-        );
-        Ok(())
-    } else {
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let vpn = is_network_blocked_error(&combined);
-        let friendly = if vpn {
-            "Не удалось подключиться к серверу загрузки — возможно, нужен VPN.".to_string()
-        } else if combined.contains("No applicable update found") {
-            "Уже установлена актуальная версия.".to_string()
-        } else {
-            format!("{verb} не завершилось. Попробуйте ещё раз или закройте программу перед действием.")
-        };
-        emit_progress(app, app_id, "error", None, &friendly, Some(friendly.clone()), vpn);
-        Err(friendly)
+    match result {
+        Ok(()) => {
+            emit_progress(app, app_id, "done", Some(100), "Готово!", None, false);
+            Ok(())
+        }
+        Err((msg, vpn)) => {
+            emit_progress(app, app_id, "error", None, &msg, Some(msg.clone()), vpn);
+            Err(msg)
+        }
     }
 }
 
@@ -834,7 +1069,13 @@ pub async fn uninstall_app(app: AppHandle, app_id: String) -> Result<(), String>
     let name = item.name.clone();
     let out = tokio::task::spawn_blocking(move || {
         silent_command("winget")
-            .args(["uninstall", "--name", &name, "--silent"])
+            .args([
+                "uninstall",
+                "--name",
+                &name,
+                "--silent",
+                "--disable-interactivity",
+            ])
             .output()
     })
     .await

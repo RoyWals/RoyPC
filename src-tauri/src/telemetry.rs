@@ -148,6 +148,33 @@ fn query_nvidia_live() -> (Option<f32>, Option<f32>, Option<f64>, Option<f64>) {
     (None, None, None, None)
 }
 
+pub fn is_virtual_network_iface(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    [
+        "loopback",
+        "wintun",
+        "wireguard",
+        "utun",
+        "tun",
+        "tap",
+        "amnezia",
+        "happ",
+        "incy",
+        "sing-box",
+        "xray",
+        "vethernet",
+        "wsl",
+        "tailscale",
+        "zerotier",
+        "radmin",
+        "hyper-v",
+        "vmware",
+        "virtualbox",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+}
+
 pub fn spawn_telemetry_loop(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut sys = System::new_all();
@@ -189,9 +216,19 @@ pub fn spawn_telemetry_loop(app: AppHandle) {
 
             let mut down_bytes: u64 = 0;
             let mut up_bytes: u64 = 0;
-            for (_name, data) in &networks {
-                down_bytes = down_bytes.saturating_add(data.received());
-                up_bytes = up_bytes.saturating_add(data.transmitted());
+            let mut phys_count: usize = 0;
+            for (name, data) in &networks {
+                if !is_virtual_network_iface(name) {
+                    down_bytes = down_bytes.saturating_add(data.received());
+                    up_bytes = up_bytes.saturating_add(data.transmitted());
+                    phys_count += 1;
+                }
+            }
+            if phys_count == 0 {
+                for (_name, data) in &networks {
+                    down_bytes = down_bytes.saturating_add(data.received());
+                    up_bytes = up_bytes.saturating_add(data.transmitted());
+                }
             }
             // Interval is 1.2s
             let net_down_kbps = (down_bytes as f64 / 1024.0) / 1.2;
