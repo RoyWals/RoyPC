@@ -146,6 +146,68 @@
       "iconText": "TL"
     },
     {
+      "id": "cristalix",
+      "name": "Cristalix",
+      "category": "games",
+      "description": "Крупнейший русскоязычный Minecraft-проект с мини-играми и собственным лаунчером.",
+      "publisher": "Cristalix",
+      "website": "https://cristalix.gg/launcher",
+      "installType": "web_page",
+      "detectNames": ["Cristalix"],
+      "accentColor": "#38bdf8",
+      "iconText": "CX"
+    },
+    {
+      "id": "streamcraft",
+      "name": "StreamCraft",
+      "category": "games",
+      "description": "Игровой проект Minecraft с модовыми серверами (HiTech, Magic и др.).",
+      "publisher": "StreamCraft",
+      "website": "https://streamcraft.net/",
+      "installType": "web_page",
+      "detectNames": ["StreamCraft"],
+      "accentColor": "#a855f7",
+      "iconText": "SC"
+    },
+    {
+      "id": "gribland",
+      "name": "GribLand",
+      "category": "games",
+      "description": "Лаунчер и сервера Minecraft проекта GribLand.",
+      "publisher": "GribLand",
+      "website": "https://gribland.net/",
+      "installType": "web_page",
+      "detectNames": ["GribLand", "Gribland"],
+      "accentColor": "#22c55e",
+      "iconText": "GL"
+    },
+    {
+      "id": "roblox",
+      "name": "Roblox Player",
+      "category": "games",
+      "description": "Официальный клиент платформы Roblox для запуска миллионов игр и режимов.",
+      "publisher": "Roblox Corporation",
+      "website": "https://www.roblox.com",
+      "installType": "winget",
+      "wingetId": "Roblox.Roblox",
+      "detectNames": ["Roblox Player"],
+      "accentColor": "#e11d48",
+      "iconText": "RB"
+    },
+    {
+      "id": "roblox-studio",
+      "name": "Roblox Studio",
+      "category": "games",
+      "description": "Среда разработки 3D-игр и миров для платформы Roblox.",
+      "publisher": "Roblox Corporation",
+      "website": "https://create.roblox.com",
+      "installType": "winget",
+      "wingetId": "Roblox.RobloxStudio",
+      "detectNames": ["Roblox Studio"],
+      "accentColor": "#0284c7",
+      "iconText": "RS"
+    },
+    {
       "id": "discord",
       "name": "Discord",
       "category": "social",

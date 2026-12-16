@@ -350,6 +350,14 @@ export function AppsPage({
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
                     </>
+                  ) : app.installType === 'web_page' ? (
+                    <button
+                      onClick={() => api.openExternal(app.website)}
+                      className="flex w-full items-center justify-center gap-2 rounded-xl border border-violet-500/35 bg-violet-600/20 px-3 py-2 text-xs font-semibold text-violet-100 transition hover:bg-violet-600/35"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      Скачать с сайта
+                    </button>
                   ) : (
                     <button
                       onClick={() => onEnqueue(app.id, 'install')}

@@ -189,6 +189,69 @@ export interface SelfUpdateProgress {
   message: string;
 }
 
+export interface GameCollection {
+  id: string;
+  name: string;
+  gameIds: string[];
+}
+
+export interface CustomGameEntry {
+  id: string;
+  name: string;
+  exePath: string;
+  coverUrl?: string;
+  args?: string;
+}
+
+export interface RobloxPlaceEntry {
+  id: string;
+  name: string;
+  placeId: string;
+  coverUrl?: string;
+}
+
+export interface MinecraftClient {
+  id: string;
+  name: string;
+  exePath: string;
+  source: string;
+}
+
+export interface LibraryUserData {
+  collections: GameCollection[];
+  favorites: string[];
+  customGames: CustomGameEntry[];
+  robloxPlaces: RobloxPlaceEntry[];
+  customMinecraftClients: MinecraftClient[];
+  defaultMinecraftClientId?: string;
+  steamProfileOverride?: string;
+  autoGameModeOnLaunch: boolean;
+}
+
+export interface GameItem {
+  id: string;
+  name: string;
+  platform: 'steam' | 'epic' | 'battlenet' | 'minecraft' | 'roblox' | 'custom';
+  installed: boolean;
+  coverUrl?: string;
+  heroUrl?: string;
+  sizeBytes?: number;
+  playtimeHours?: number;
+  launchTarget: string;
+  installTarget?: string;
+  uninstallTarget?: string;
+  canUninstall: boolean;
+  minecraftClients: MinecraftClient[];
+  defaultMinecraftId?: string;
+}
+
+export interface GameLibraryResponse {
+  games: GameItem[];
+  userData: LibraryUserData;
+  steamDetectedId?: string;
+  steamProfilePrivate: boolean;
+}
+
 export const isTauriEnv = (): boolean =>
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -244,6 +307,17 @@ export const api = {
 
   checkAppUpdate: () => invoke<AppUpdateInfo>('check_app_update'),
   installAppUpdate: () => invoke<void>('install_app_update'),
+
+  scanGameLibrary: () => invoke<GameLibraryResponse>('scan_game_library'),
+  launchGame: (target: string, minecraftClientPath?: string) =>
+    invoke<void>('launch_game', { target, minecraftClientPath }),
+  installLibraryGame: (target: string) =>
+    invoke<void>('install_library_game', { target }),
+  uninstallLibraryGame: (platform: string, target: string) =>
+    invoke<void>('uninstall_library_game', { platform, target }),
+  saveLibraryUserData: (data: LibraryUserData) =>
+    invoke<LibraryUserData>('save_library_user_data', { data }),
+  pickExeFile: () => invoke<string | null>('pick_exe_file'),
 
   toggleMainWindow: () => invoke<void>('toggle_main_window'),
   toggleOverlayWindow: () => invoke<void>('toggle_overlay_window'),

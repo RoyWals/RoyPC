@@ -1,6 +1,7 @@
 mod apps;
 mod audio_media;
 mod cleaner;
+mod games;
 mod settings;
 mod system_tools;
 mod telemetry;
@@ -246,6 +247,12 @@ pub fn run() {
             apps::update_all_apps,
             apps::uninstall_app,
             apps::open_downloads_folder,
+            games::scan_game_library,
+            games::launch_game,
+            games::install_library_game,
+            games::uninstall_library_game,
+            games::save_library_user_data,
+            games::pick_exe_file,
             was_started_minimized,
             audio_media::get_audio_sessions,
             audio_media::set_master_volume,

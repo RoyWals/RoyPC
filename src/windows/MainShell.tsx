@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Download,
+  Gamepad2,
   LayoutGrid,
   Minus,
   PanelLeft,
@@ -21,16 +22,19 @@ import {
   AppUpdateInfo,
   CatalogApp,
   formatHotkeyDisplay,
+  GameLibraryResponse,
+  LibraryUserData,
   SelfUpdateProgress,
   TelemetrySnapshot,
 } from '../lib/api';
 import { AppsPage } from '../pages/AppsPage';
 import { CleanerPage } from '../pages/CleanerPage';
+import { GamesPage } from '../pages/GamesPage';
 import { MonitorPage } from '../pages/MonitorPage';
 import { SettingsPage } from '../pages/SettingsPage';
 import { ToolsPage } from '../pages/ToolsPage';
 
-type NavTab = 'apps' | 'monitor' | 'cleaner' | 'tools' | 'settings';
+type NavTab = 'games' | 'apps' | 'monitor' | 'cleaner' | 'tools' | 'settings';
 
 export interface AppQueueJob {
   appId: string;
@@ -38,6 +42,7 @@ export interface AppQueueJob {
 }
 
 const NAV_ITEMS: { id: NavTab; label: string; icon: typeof LayoutGrid }[] = [
+  { id: 'games', label: 'Мои игры', icon: Gamepad2 },
   { id: 'apps', label: 'Приложения', icon: LayoutGrid },
   { id: 'monitor', label: 'Мониторинг', icon: Activity },
   { id: 'cleaner', label: 'Очистка ПК', icon: Trash2 },
@@ -46,8 +51,8 @@ const NAV_ITEMS: { id: NavTab; label: string; icon: typeof LayoutGrid }[] = [
 ];
 
 export function MainShell() {
-  const [tab, setTab] = useState<NavTab>('apps');
-  const [appVersion, setAppVersion] = useState('1.1.0');
+  const [tab, setTab] = useState<NavTab>('games');
+  const [appVersion, setAppVersion] = useState('1.2.0');
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [showIntro, setShowIntro] = useState(false);
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
@@ -68,6 +73,30 @@ export function MainShell() {
   >({});
   const [appQueue, setAppQueue] = useState<AppQueueJob[]>([]);
   const [activeJob, setActiveJob] = useState<AppQueueJob | null>(null);
+
+  // Lifted Game Library state
+  const [library, setLibrary] = useState<GameLibraryResponse | null>(null);
+  const [scanningLibrary, setScanningLibrary] = useState(true);
+
+  const refreshLibrary = useCallback(async () => {
+    setScanningLibrary(true);
+    try {
+      const lib = await api.scanGameLibrary();
+      setLibrary(lib);
+    } catch {
+      // keep previous library
+    } finally {
+      setScanningLibrary(false);
+    }
+  }, []);
+
+  const handleSaveLibraryUserData = useCallback(
+    async (data: LibraryUserData) => {
+      const saved = await api.saveLibraryUserData(data);
+      setLibrary((prev) => (prev ? { ...prev, userData: saved } : prev));
+    },
+    [],
+  );
 
   const refreshApps = useCallback(async () => {
     setScanningApps(true);
@@ -111,6 +140,7 @@ export function MainShell() {
       .catch(() => {});
 
     refreshApps();
+    refreshLibrary();
     checkUpdates();
 
     const unlistenTel = api.onTelemetry(setTelemetry);
@@ -133,7 +163,7 @@ export function MainShell() {
       unlistenUpd.then((u) => u());
       unlistenProg.then((u) => u());
     };
-  }, [checkUpdates, refreshApps]);
+  }, [checkUpdates, refreshApps, refreshLibrary]);
 
   // Sequential App Hub queue runner (prevents parallel Windows Installer conflicts)
   useEffect(() => {
@@ -395,6 +425,14 @@ export function MainShell() {
 
         {/* Active Page */}
         <main className="min-w-0 flex-1 bg-gradient-to-br from-[#07060B] via-[#060608] to-[#0C0914] p-6">
+          {tab === 'games' && (
+            <GamesPage
+              library={library}
+              scanning={scanningLibrary}
+              onRefresh={refreshLibrary}
+              onSaveUserData={handleSaveLibraryUserData}
+            />
+          )}
           {tab === 'apps' && (
             <AppsPage
               apps={catalogApps}

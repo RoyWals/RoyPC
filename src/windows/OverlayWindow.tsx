@@ -7,6 +7,7 @@ import {
   MemoryStick,
   Monitor,
   Pause,
+  Play,
   SkipBack,
   SkipForward,
   Volume2,
@@ -20,6 +21,7 @@ import {
   AppSettings,
   AudioOverview,
   formatHotkeyDisplay,
+  GameItem,
   GameModeStatus,
   TelemetrySnapshot,
 } from '../lib/api';
@@ -33,21 +35,29 @@ export function OverlayWindow() {
     closedApps: [],
   });
   const [hudActive, setHudActive] = useState(false);
+  const [favGames, setFavGames] = useState<GameItem[]>([]);
   const [timeStr, setTimeStr] = useState('');
   const [animKey, setAnimKey] = useState(0);
 
   const refreshControls = useCallback(async () => {
     try {
-      const [aud, cfg, gm, hud] = await Promise.all([
+      const [aud, cfg, gm, hud, lib] = await Promise.all([
         api.getAudioSessions(),
         api.getSettings(),
         api.getGameModeState(),
         api.getHudVisible(),
+        api.scanGameLibrary().catch(() => null),
       ]);
       setAudio(aud);
       setSettings(cfg);
       setGameMode(gm);
       setHudActive(hud);
+      if (lib) {
+        const favs = lib.games
+          .filter((g) => g.installed && lib.userData.favorites.includes(g.id))
+          .slice(0, 3);
+        setFavGames(favs);
+      }
     } catch {
       // ignore transient errors
     }
@@ -306,6 +316,27 @@ export function OverlayWindow() {
               </div>
             )}
           </div>
+
+          {/* Quick Launch Favorite Games */}
+          {favGames.length > 0 && (
+            <div className="mt-3 rounded-xl border border-white/8 bg-white/[0.03] p-2.5">
+              <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                Быстрый запуск
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {favGames.map((g) => (
+                  <button
+                    key={g.id}
+                    onClick={() => api.launchGame(g.launchTarget)}
+                    className="flex items-center gap-1 rounded-lg bg-emerald-600/20 border border-emerald-500/30 px-2 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-600/35"
+                  >
+                    <Play className="h-2.5 w-2.5 fill-emerald-300" />
+                    <span className="max-w-[95px] truncate">{g.name}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Mini Task Manager */}
           <div className="mt-3 rounded-xl border border-white/8 bg-white/[0.03] p-3">
