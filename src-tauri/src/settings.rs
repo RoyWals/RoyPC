@@ -9,6 +9,18 @@ fn default_true() -> bool {
     true
 }
 
+fn default_hotkey_borderless() -> String {
+    "CommandOrControl+Alt+F".to_string()
+}
+
+fn default_gpu_alert() -> u8 {
+    85
+}
+
+fn default_disk_alert() -> u16 {
+    15
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -21,6 +33,8 @@ pub struct AppSettings {
     pub hotkey_main: String,
     pub hotkey_overlay: String,
     pub hotkey_hud: String,
+    #[serde(default = "default_hotkey_borderless")]
+    pub hotkey_borderless: String,
     pub overlay_side: String,
     pub hud_corner: String,
     pub hud_opacity: u8,
@@ -31,6 +45,12 @@ pub struct AppSettings {
     pub hud_show_net: bool,
     pub game_mode_apps_to_close: Vec<String>,
     pub nvidia_cleanup_days: u32,
+    #[serde(default = "default_true")]
+    pub health_alerts_enabled: bool,
+    #[serde(default = "default_gpu_alert")]
+    pub alert_gpu_temp_c: u8,
+    #[serde(default = "default_disk_alert")]
+    pub alert_low_disk_gb: u16,
 }
 
 impl Default for AppSettings {
@@ -44,6 +64,7 @@ impl Default for AppSettings {
             hotkey_main: "CommandOrControl+Alt+R".to_string(),
             hotkey_overlay: "CommandOrControl+Alt+O".to_string(),
             hotkey_hud: "CommandOrControl+Alt+Y".to_string(),
+            hotkey_borderless: "CommandOrControl+Alt+F".to_string(),
             overlay_side: "left".to_string(),
             hud_corner: "top-left".to_string(),
             hud_opacity: 88,
@@ -58,6 +79,9 @@ impl Default for AppSettings {
                 "qbittorrent.exe".to_string(),
             ],
             nvidia_cleanup_days: 60,
+            health_alerts_enabled: true,
+            alert_gpu_temp_c: 85,
+            alert_low_disk_gb: 15,
         }
     }
 }
@@ -92,6 +116,36 @@ pub fn write_settings_to_disk(settings: &AppSettings) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub fn apply_topmost_ex_style(win: &tauri::WebviewWindow, no_activate: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+
+    if let Ok(raw_hwnd) = win.hwnd() {
+        let hwnd = HWND(raw_hwnd.0);
+        unsafe {
+            let mut ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            ex |= WS_EX_TOOLWINDOW.0 as i32;
+            if no_activate {
+                ex |= WS_EX_NOACTIVATE.0 as i32;
+            }
+            SetWindowLongW(hwnd, GWL_EXSTYLE, ex);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
 pub fn position_overlay_window(app: &AppHandle, side: &str) {
     if let Some(win) = app.get_webview_window("overlay") {
         if let Ok(Some(monitor)) = win.primary_monitor() {
@@ -109,6 +163,8 @@ pub fn position_overlay_window(app: &AppHandle, side: &str) {
             let _ = win.set_size(tauri::PhysicalSize::new(width as u32, height as u32));
             let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
         }
+        #[cfg(windows)]
+        apply_topmost_ex_style(&win, false);
     }
 }
 
@@ -137,6 +193,8 @@ pub fn position_hud_window(app: &AppHandle, corner: &str) {
             let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
         }
         let _ = win.set_ignore_cursor_events(true);
+        #[cfg(windows)]
+        apply_topmost_ex_style(&win, true);
     }
 }
 
@@ -148,6 +206,7 @@ pub fn register_hotkeys(app: &AppHandle, settings: &AppSettings) -> Result<(), S
         ("главного окна", settings.hotkey_main.as_str()),
         ("боковой шторки", settings.hotkey_overlay.as_str()),
         ("Mini-HUD", settings.hotkey_hud.as_str()),
+        ("режима без рамок", settings.hotkey_borderless.as_str()),
     ];
 
     for (label, combo) in pairs {
@@ -189,6 +248,7 @@ pub fn save_settings(
     if previous.hotkey_main != new_settings.hotkey_main
         || previous.hotkey_overlay != new_settings.hotkey_overlay
         || previous.hotkey_hud != new_settings.hotkey_hud
+        || previous.hotkey_borderless != new_settings.hotkey_borderless
     {
         if let Err(err) = register_hotkeys(&app, &new_settings) {
             let _ = register_hotkeys(&app, &previous);

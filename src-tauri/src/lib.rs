@@ -69,6 +69,8 @@ pub fn toggle_hud(app: &AppHandle) {
             position_hud_window(app, &corner);
             let _ = win.show();
             let _ = win.set_ignore_cursor_events(true);
+            #[cfg(windows)]
+            settings::apply_topmost_ex_style(&win, true);
         }
     }
 }
@@ -155,6 +157,8 @@ pub fn run() {
                         toggle_overlay(app);
                     } else if matches_shortcut(shortcut, &cfg.hotkey_hud) {
                         toggle_hud(app);
+                    } else if matches_shortcut(shortcut, &cfg.hotkey_borderless) {
+                        let _ = system_tools::toggle_foreground_borderless(app.clone());
                     }
                 })
                 .build(),
@@ -230,8 +234,9 @@ pub fn run() {
                 });
             }
 
-            // Start smart background telemetry loop
+            // Start smart background telemetry loop & non-Steam playtime tracker
             telemetry::spawn_telemetry_loop(handle);
+            games::spawn_playtime_tracker();
 
             Ok(())
         })
@@ -261,6 +266,8 @@ pub fn run() {
             audio_media::media_control,
             cleaner::scan_cleaner,
             cleaner::run_cleaner,
+            cleaner::analyze_disk_usage,
+            cleaner::reveal_in_explorer,
             system_tools::is_elevated,
             system_tools::restart_as_admin,
             system_tools::get_startup_items,
@@ -269,6 +276,13 @@ pub fn run() {
             system_tools::set_game_mode,
             system_tools::run_ping_check,
             system_tools::flush_network,
+            system_tools::get_gaming_notes,
+            system_tools::save_gaming_notes,
+            system_tools::toggle_foreground_borderless,
+            system_tools::get_shutdown_timer,
+            system_tools::start_shutdown_countdown,
+            system_tools::start_shutdown_on_download_done,
+            system_tools::cancel_shutdown_timer,
             updater::check_app_update,
             updater::install_app_update,
             toggle_main_window,

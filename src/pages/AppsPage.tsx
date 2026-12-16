@@ -26,7 +26,8 @@ const CATEGORIES = [
   { id: 'games', label: 'Игровые лаунчеры' },
   { id: 'social', label: 'Общение и стриминг' },
   { id: 'network', label: 'Сеть и приватность' },
-  { id: 'office', label: 'Офис и творчество' },
+  { id: 'office', label: 'Офис и код' },
+  { id: 'creative', label: 'Монтаж, музыка и дизайн' },
   { id: 'browsers', label: 'Браузеры' },
   { id: 'media', label: 'Медиа и файлы' },
   { id: 'system', label: 'Для ПК и драйверы' },
@@ -147,7 +148,7 @@ export function AppsPage({
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Поиск программ: Steam, LibreOffice, Happ, DuckDuckGo, Discord..."
+            placeholder="Поиск программ: Steam, Shotcut, FL Studio, Happ, DuckDuckGo..."
             className="w-full rounded-xl border border-white/10 bg-[#0D0C14] py-2.5 pl-10 pr-4 text-sm text-white placeholder-zinc-500 outline-none transition focus:border-violet-500/60"
           />
         </div>

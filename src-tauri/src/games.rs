@@ -66,6 +66,8 @@ pub struct LibraryUserData {
     pub steam_profile_override: Option<String>,
     #[serde(default)]
     pub auto_game_mode_on_launch: bool,
+    #[serde(default)]
+    pub local_playtime_seconds: HashMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -898,6 +900,17 @@ pub async fn scan_game_library() -> GameLibraryResponse {
     all_games.extend(epic_games);
     all_games.extend(bnet_games);
 
+    // Apply locally tracked playtime hours for non-Steam games (or Steam fallback)
+    for g in &mut all_games {
+        if g.playtime_hours.is_none() {
+            if let Some(&secs) = user_data.local_playtime_seconds.get(&g.id) {
+                if secs >= 60 {
+                    g.playtime_hours = Some((secs as f32 / 3600.0 * 10.0).round() / 10.0);
+                }
+            }
+        }
+    }
+
     // Sort: installed first, then alphabetically
     all_games.sort_by(|a, b| {
         b.installed
@@ -915,6 +928,116 @@ pub async fn scan_game_library() -> GameLibraryResponse {
         *guard = Some(resp.clone());
     }
     resp
+}
+
+pub fn spawn_playtime_tracker() {
+    tauri::async_runtime::spawn(async move {
+        use sysinfo::{ProcessesToUpdate, System};
+        let mut sys = System::new();
+        let mut flush_ticks: u32 = 0;
+        let mut dirty = false;
+
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            sys.refresh_processes(ProcessesToUpdate::All, true);
+
+            let running_names: Vec<String> = sys
+                .processes()
+                .values()
+                .map(|p| p.name().to_string_lossy().to_lowercase())
+                .collect();
+
+            let mut data = load_user_data();
+            let mut matched_ids: HashSet<String> = HashSet::new();
+
+            // Minecraft (Java / Cristalix / StreamCraft / GribLand / TLauncher / Prism / Modrinth)
+            let mc_keywords = [
+                "javaw.exe",
+                "cristalix",
+                "streamcraft",
+                "gribland",
+                "tlauncher",
+                "prismlauncher",
+                "modrinth",
+            ];
+            if running_names
+                .iter()
+                .any(|n| mc_keywords.iter().any(|k| n.contains(k)))
+            {
+                matched_ids.insert("minecraft-hub".to_string());
+            }
+
+            if running_names.iter().any(|n| n == "robloxplayerbeta.exe") {
+                matched_ids.insert("roblox-player".to_string());
+            }
+            if running_names.iter().any(|n| n == "robloxstudiobeta.exe") {
+                matched_ids.insert("roblox-studio".to_string());
+            }
+
+            for cg in &data.custom_games {
+                if let Some(exe_name) = Path::new(&cg.exe_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_lowercase())
+                {
+                    if running_names.iter().any(|n| n == &exe_name) {
+                        matched_ids.insert(cg.id.clone());
+                    }
+                }
+            }
+
+            // Heuristic match for installed Epic / Battle.net games from cached library
+            if let Ok(guard) = CACHED_LIBRARY.lock() {
+                if let Some(ref lib) = *guard {
+                    for g in &lib.games {
+                        if !g.installed || (g.platform != "epic" && g.platform != "battlenet") {
+                            continue;
+                        }
+                        let clean = g
+                            .name
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric())
+                            .collect::<String>()
+                            .to_lowercase();
+                        if clean.len() >= 4
+                            && running_names.iter().any(|n| {
+                                let proc_clean = n
+                                    .strip_suffix(".exe")
+                                    .unwrap_or(n)
+                                    .chars()
+                                    .filter(|c| c.is_ascii_alphanumeric())
+                                    .collect::<String>();
+                                proc_clean.len() >= 4 && proc_clean.contains(&clean)
+                            })
+                        {
+                            matched_ids.insert(g.id.clone());
+                        }
+                    }
+                }
+            }
+
+            if !matched_ids.is_empty() {
+                for id in matched_ids {
+                    let entry = data.local_playtime_seconds.entry(id).or_insert(0);
+                    *entry = entry.saturating_add(30);
+                }
+                dirty = true;
+            }
+
+            flush_ticks += 1;
+            if dirty && flush_ticks >= 4 {
+                flush_ticks = 0;
+                dirty = false;
+                let _ = save_user_data_to_disk(&data);
+                if let Ok(mut guard) = CACHED_LIBRARY.lock() {
+                    if let Some(ref mut cached) = *guard {
+                        cached.user_data.local_playtime_seconds =
+                            data.local_playtime_seconds.clone();
+                    }
+                }
+            }
+        }
+    });
 }
 
 #[cfg(windows)]

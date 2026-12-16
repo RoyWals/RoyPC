@@ -2,23 +2,37 @@ import { useEffect, useState } from 'react';
 import {
   Flame,
   Globe,
+  Maximize2,
   Power,
   RefreshCw,
   Rocket,
+  Timer,
   Wifi,
   Zap,
 } from 'lucide-react';
 import {
   api,
   AppSettings,
+  formatHotkeyDisplay,
   GameModeStatus,
   PingCheckReport,
+  ShutdownTimerState,
   StartupItem,
 } from '../lib/api';
 
 interface ToolsPageProps {
   settings: AppSettings;
   onSaveSettings: (next: AppSettings) => Promise<void>;
+}
+
+function formatCountdown(secs: number): string {
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  if (h > 0) {
+    return `${h} ч ${String(m).padStart(2, '0')} мин ${String(s).padStart(2, '0')} сек`;
+  }
+  return `${m} мин ${String(s).padStart(2, '0')} сек`;
 }
 
 export function ToolsPage({ settings, onSaveSettings }: ToolsPageProps) {
@@ -33,13 +47,20 @@ export function ToolsPage({ settings, onSaveSettings }: ToolsPageProps) {
   const [appsInput, setAppsInput] = useState(
     settings.gameModeAppsToClose.join(', '),
   );
+  const [shutdownTimer, setShutdownTimer] = useState<ShutdownTimerState | null>(
+    null,
+  );
+  const [customMinutes, setCustomMinutes] = useState('45');
 
   useEffect(() => {
     api.getGameModeState().then(setGameMode).catch(() => {});
     api.getStartupItems().then(setStartup).catch(() => {});
+    api.getShutdownTimer().then(setShutdownTimer).catch(() => {});
     const unlistenGm = api.onGameModeChanged(setGameMode);
+    const unlistenTimer = api.onShutdownTimerTick(setShutdownTimer);
     return () => {
       unlistenGm.then((u) => u());
+      unlistenTimer.then((u) => u());
     };
   }, []);
 
@@ -91,7 +112,7 @@ export function ToolsPage({ settings, onSaveSettings }: ToolsPageProps) {
           Утилиты и оптимизация
         </h2>
         <p className="mt-0.5 text-xs text-zinc-400">
-          Игровой режим, автозагрузка программ и быстрая диагностика сети
+          Игровой режим, таймер выключения, автозагрузка и диагностика сети
         </p>
       </div>
 
@@ -238,9 +259,134 @@ export function ToolsPage({ settings, onSaveSettings }: ToolsPageProps) {
                     </div>
                   ))}
                 </div>
-                <p className="text-[11px] text-zinc-400">{pingReport.summary}</p>
+                <p className="text-[11px] text-zinc-400">
+                  {pingReport.summary}
+                </p>
               </div>
             )}
+          </div>
+        </div>
+      </div>
+
+      {/* Shutdown Timer + Borderless Fullscreen Tip */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        {/* PC Shutdown Timer */}
+        <div className="rounded-2xl border border-white/8 bg-[#0D0C14] p-5">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-500/15 text-amber-300">
+              <Timer className="h-5 w-5" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                Таймер выключения ПК
+              </h3>
+              <p className="text-xs text-zinc-400">
+                Выключить компьютер по таймеру или когда игра докачается
+              </p>
+            </div>
+          </div>
+
+          {shutdownTimer?.active ? (
+            <div className="mt-4 rounded-xl border border-amber-500/35 bg-amber-950/25 p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-bold text-amber-200">
+                    {shutdownTimer.mode === 'countdown'
+                      ? `Выключение через ${formatCountdown(shutdownTimer.remainingSeconds)}`
+                      : 'Ждём окончания загрузки'}
+                  </div>
+                  {shutdownTimer.mode === 'download_finish' && (
+                    <div className="mt-0.5 text-[11px] text-zinc-300">
+                      Скорость сейчас: {Math.round(shutdownTimer.currentDownKbps)} КБ/с
+                      {shutdownTimer.lowSpeedSeconds > 0
+                        ? ` · простой ${shutdownTimer.lowSpeedSeconds}/180 сек`
+                        : ' · идёт скачивание'}
+                    </div>
+                  )}
+                </div>
+                <button
+                  onClick={() => api.cancelShutdownTimer()}
+                  className="rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-500"
+                >
+                  Отменить
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="mt-4 space-y-2.5">
+              <div className="flex flex-wrap gap-2">
+                {[
+                  { min: 30, label: '30 мин' },
+                  { min: 60, label: '1 час' },
+                  { min: 120, label: '2 часа' },
+                ].map((p) => (
+                  <button
+                    key={p.min}
+                    onClick={() => api.startShutdownCountdown(p.min)}
+                    className="rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-violet-500/40 hover:bg-violet-600/20"
+                  >
+                    {p.label}
+                  </button>
+                ))}
+                <div className="flex items-center gap-1">
+                  <input
+                    type="number"
+                    min={1}
+                    max={720}
+                    value={customMinutes}
+                    onChange={(e) => setCustomMinutes(e.target.value)}
+                    className="w-16 rounded-xl border border-white/10 bg-black/35 px-2.5 py-1.5 text-xs text-white outline-none"
+                  />
+                  <button
+                    onClick={() =>
+                      api.startShutdownCountdown(
+                        Math.max(1, Number(customMinutes) || 30),
+                      )
+                    }
+                    className="rounded-xl border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-white/10"
+                  >
+                    мин
+                  </button>
+                </div>
+              </div>
+
+              <button
+                onClick={() => api.startShutdownOnDownloadDone(200)}
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-violet-500/35 bg-violet-600/20 py-2 text-xs font-semibold text-violet-100 hover:bg-violet-600/35"
+              >
+                <Power className="h-3.5 w-3.5" />
+                Выключить ПК, когда докачается игра
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Borderless Fullscreen info card */}
+        <div className="flex flex-col justify-between rounded-2xl border border-white/8 bg-[#0D0C14] p-5">
+          <div>
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-violet-500/15 text-violet-300">
+                <Maximize2 className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-white">
+                  Полный экран без рамок (вместо F11)
+                </h3>
+                <p className="text-xs text-zinc-400">
+                  Убирает рамку и нижнюю панель задач, оставляя шторку поверх игры
+                </p>
+              </div>
+            </div>
+            <p className="mt-3 text-xs leading-relaxed text-zinc-400">
+              Если в Minecraft (Cristalix, GribLand, TLauncher) или другой игре
+              нажать обычное F11, Windows отключает показ оверлеев. Переключите
+              игру в оконный режим и нажмите{' '}
+              <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-violet-200">
+                {formatHotkeyDisplay(settings.hotkeyBorderless)}
+              </span>{' '}
+              — окно растянется на весь экран без нижней панели задач, а шторка и
+              Mini-HUD будут работать идеально.
+            </p>
           </div>
         </div>
       </div>

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Download,
   Keyboard,
   Monitor,
@@ -26,7 +27,11 @@ interface SettingsPageProps {
   onInstallUpdate: () => Promise<void>;
 }
 
-type HotkeyField = 'hotkeyMain' | 'hotkeyOverlay' | 'hotkeyHud';
+type HotkeyField =
+  | 'hotkeyMain'
+  | 'hotkeyOverlay'
+  | 'hotkeyHud'
+  | 'hotkeyBorderless';
 
 function HotkeyRecorder({
   label,
@@ -176,6 +181,13 @@ export function SettingsPage({
             value={settings.hotkeyHud}
             recording={recordingField === 'hotkeyHud'}
             onStartRecord={() => setRecordingField('hotkeyHud')}
+            onCancel={() => setRecordingField(null)}
+          />
+          <HotkeyRecorder
+            label="Полный экран без рамок (вместо F11)"
+            value={settings.hotkeyBorderless}
+            recording={recordingField === 'hotkeyBorderless'}
+            onStartRecord={() => setRecordingField('hotkeyBorderless')}
             onCancel={() => setRecordingField(null)}
           />
         </div>
@@ -354,6 +366,72 @@ export function SettingsPage({
               />
             </label>
           ))}
+        </div>
+      </div>
+
+      {/* Health Alerts */}
+      <div className="rounded-2xl border border-white/8 bg-[#0D0C14] p-5">
+        <div className="mb-3 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 text-amber-400" />
+            <h3 className="text-sm font-bold text-white">
+              Предупреждения о здоровье ПК
+            </h3>
+          </div>
+          <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+            <input
+              type="checkbox"
+              checked={settings.healthAlertsEnabled}
+              onChange={(e) =>
+                onSaveSettings({
+                  ...settings,
+                  healthAlertsEnabled: e.target.checked,
+                })
+              }
+              className="h-4 w-4 accent-violet-500"
+            />
+            Включены
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 text-xs sm:grid-cols-2">
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-white/6 bg-black/25 px-3.5 py-2.5">
+            <span className="text-zinc-300">
+              Перегрев GPU ({settings.alertGpuTempC}°C)
+            </span>
+            <input
+              type="range"
+              min={70}
+              max={95}
+              value={settings.alertGpuTempC}
+              onChange={(e) =>
+                onSaveSettings({
+                  ...settings,
+                  alertGpuTempC: Number(e.target.value),
+                })
+              }
+              className="roy-slider w-32"
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-white/6 bg-black/25 px-3.5 py-2.5">
+            <span className="text-zinc-300">
+              Мало места на C: ({settings.alertLowDiskGb} ГБ)
+            </span>
+            <input
+              type="range"
+              min={5}
+              max={50}
+              value={settings.alertLowDiskGb}
+              onChange={(e) =>
+                onSaveSettings({
+                  ...settings,
+                  alertLowDiskGb: Number(e.target.value),
+                })
+              }
+              className="roy-slider w-32"
+            />
+          </div>
         </div>
       </div>
 

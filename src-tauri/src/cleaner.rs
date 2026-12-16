@@ -348,3 +348,228 @@ pub async fn run_cleaner(category_ids: Vec<String>, nvidia_age_days: u32) -> Cle
         items: Vec::new(),
     })
 }
+
+// ---------- Disk Space Analyzer («Что съело диск?») ----------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskUsageEntry {
+    pub name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskAnalysisResult {
+    pub root_path: String,
+    pub total_scanned_bytes: u64,
+    pub top_folders: Vec<DiskUsageEntry>,
+    pub largest_files: Vec<DiskUsageEntry>,
+}
+
+fn scan_folder_and_large_files(
+    dir: &Path,
+    large_files: &mut Vec<DiskUsageEntry>,
+    depth: usize,
+) -> u64 {
+    if depth > 14 {
+        return 0;
+    }
+    let mut total: u64 = 0;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let name_lower = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if matches!(
+                name_lower.as_str(),
+                "$recycle.bin" | "system volume information" | "winsxs" | "documents and settings"
+            ) {
+                continue;
+            }
+            total = total.saturating_add(scan_folder_and_large_files(&p, large_files, depth + 1));
+        } else {
+            let len = meta.len();
+            total = total.saturating_add(len);
+            if len >= 100 * 1024 * 1024 {
+                large_files.push(DiskUsageEntry {
+                    name: p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Файл")
+                        .to_string(),
+                    path: p.to_string_lossy().to_string(),
+                    size_bytes: len,
+                    is_dir: false,
+                });
+            }
+        }
+    }
+    total
+}
+
+#[tauri::command]
+pub async fn analyze_disk_usage(root_path: String) -> Result<DiskAnalysisResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let root = PathBuf::from(&root_path);
+        if !root.exists() {
+            return Err("Выбранный диск не найден.".to_string());
+        }
+
+        let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+        let mut large_files: Vec<DiskUsageEntry> = Vec::new();
+        let mut total_scanned: u64 = 0;
+
+        let expand_containers = [
+            "users",
+            "program files",
+            "program files (x86)",
+            "games",
+            "игры",
+        ];
+
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    let name_lower = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if matches!(
+                        name_lower.as_str(),
+                        "$recycle.bin" | "system volume information" | "documents and settings"
+                    ) {
+                        continue;
+                    }
+                    if expand_containers.contains(&name_lower.as_str()) {
+                        if let Ok(sub_entries) = fs::read_dir(&p) {
+                            for sub in sub_entries.flatten() {
+                                let sp = sub.path();
+                                if let Ok(sm) = fs::symlink_metadata(&sp) {
+                                    if sm.is_dir() && !sm.file_type().is_symlink() {
+                                        let sub_name = sp
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("")
+                                            .to_lowercase();
+                                        if name_lower == "users"
+                                            && !matches!(
+                                                sub_name.as_str(),
+                                                "public" | "default" | "default user" | "all users"
+                                            )
+                                        {
+                                            // Expand active user's major folders (AppData, Downloads, Desktop, Videos, Documents)
+                                            if let Ok(user_subs) = fs::read_dir(&sp) {
+                                                for us in user_subs.flatten() {
+                                                    if us.path().is_dir() {
+                                                        candidate_dirs.push(us.path());
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            candidate_dirs.push(sp);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        candidate_dirs.push(p);
+                    }
+                } else {
+                    let len = meta.len();
+                    total_scanned = total_scanned.saturating_add(len);
+                    if len >= 100 * 1024 * 1024 {
+                        large_files.push(DiskUsageEntry {
+                            name: p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("Файл")
+                                .to_string(),
+                            path: p.to_string_lossy().to_string(),
+                            size_bytes: len,
+                            is_dir: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut folder_entries: Vec<DiskUsageEntry> = Vec::new();
+        for dir in candidate_dirs {
+            let sz = scan_folder_and_large_files(&dir, &mut large_files, 1);
+            total_scanned = total_scanned.saturating_add(sz);
+            if sz >= 50 * 1024 * 1024 {
+                let display = dir
+                    .to_string_lossy()
+                    .trim_start_matches(&root_path)
+                    .trim_start_matches('\\')
+                    .to_string();
+                folder_entries.push(DiskUsageEntry {
+                    name: if display.is_empty() {
+                        dir.to_string_lossy().to_string()
+                    } else {
+                        display
+                    },
+                    path: dir.to_string_lossy().to_string(),
+                    size_bytes: sz,
+                    is_dir: true,
+                });
+            }
+        }
+
+        folder_entries.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+        folder_entries.truncate(15);
+
+        large_files.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+        large_files.truncate(15);
+
+        Ok(DiskAnalysisResult {
+            root_path,
+            total_scanned_bytes: total_scanned,
+            top_folders: folder_entries,
+            largest_files: large_files,
+        })
+    })
+    .await
+    .map_err(|e| format!("Ошибка анализа диска: {e}"))?
+}
+
+#[tauri::command]
+pub fn reveal_in_explorer(path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    if p.is_file() {
+        std::process::Command::new("explorer")
+            .args(["/select,", &path])
+            .spawn()
+            .map_err(|e| format!("Не удалось открыть проводник: {e}"))?;
+    } else {
+        std::process::Command::new("explorer")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("Не удалось открыть папку: {e}"))?;
+    }
+    Ok(())
+}

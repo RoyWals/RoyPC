@@ -1,9 +1,11 @@
 use once_cell::sync::Lazy;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use sysinfo::{ProcessesToUpdate, System};
-use tauri::{AppHandle, Emitter, State};
+use sysinfo::{Networks, ProcessesToUpdate, System};
+use tauri::{AppHandle, Emitter, Manager, State};
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
 use winreg::RegKey;
 
@@ -359,4 +361,344 @@ pub async fn flush_network() -> Result<String, String> {
     } else {
         Err("Не удалось обновить сетевой кэш.".to_string())
     }
+}
+
+// ---------- Gaming Notes ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GamingNote {
+    pub id: String,
+    pub title: String,
+    pub content: String,
+    pub updated_at: u64,
+}
+
+fn notes_path() -> PathBuf {
+    let base = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    base.join("RoyPC").join("notes.json")
+}
+
+#[tauri::command]
+pub fn get_gaming_notes() -> Vec<GamingNote> {
+    let path = notes_path();
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(list) = serde_json::from_str::<Vec<GamingNote>>(&raw) {
+            if !list.is_empty() {
+                return list;
+            }
+        }
+    }
+    vec![GamingNote {
+        id: "note-default".to_string(),
+        title: "Заметки к игре".to_string(),
+        content: String::new(),
+        updated_at: 0,
+    }]
+}
+
+#[tauri::command]
+pub fn save_gaming_notes(notes: Vec<GamingNote>) -> Result<Vec<GamingNote>, String> {
+    let path = notes_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Ошибка создания папки: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(&notes).map_err(|e| format!("Ошибка: {e}"))?;
+    std::fs::write(&path, json).map_err(|e| format!("Не удалось сохранить заметки: {e}"))?;
+    Ok(notes)
+}
+
+// ---------- Borderless Fullscreen (F11 fix for Minecraft / windowed games) ----------
+
+#[cfg(windows)]
+static BORDERLESS_SAVED: Lazy<
+    Mutex<HashMap<isize, (i32, i32, windows::Win32::Foundation::RECT)>>,
+> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(windows)]
+#[tauri::command]
+pub fn toggle_foreground_borderless(app: AppHandle) -> Result<String, String> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, SetWindowLongW,
+        SetWindowPos, GWL_EXSTYLE, GWL_STYLE, HWND_TOP, SWP_FRAMECHANGED, SWP_SHOWWINDOW,
+        WS_CAPTION, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+        WS_SYSMENU, WS_THICKFRAME,
+    };
+
+    let fg: HWND = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return Err("Активное окно игры не найдено.".to_string());
+    }
+
+    // Do not modify RoyPC's own windows
+    for label in ["main", "overlay", "hud"] {
+        if let Some(w) = app.get_webview_window(label) {
+            if let Ok(hwnd) = w.hwnd() {
+                if hwnd.0 == fg.0 {
+                    return Err("Сначала переключитесь на окно игры, затем нажмите Ctrl+Alt+F.".to_string());
+                }
+            }
+        }
+    }
+
+    let mut class_buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(fg, &mut class_buf) };
+    let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+    if matches!(
+        class_name.as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) {
+        return Err("Нельзя перевести рабочий стол в режим без рамок.".to_string());
+    }
+
+    let key = fg.0 as isize;
+    let mut map = BORDERLESS_SAVED
+        .lock()
+        .map_err(|_| "Ошибка состояния окна".to_string())?;
+
+    if let Some((orig_style, orig_ex, orig_rect)) = map.remove(&key) {
+        unsafe {
+            SetWindowLongW(fg, GWL_STYLE, orig_style);
+            SetWindowLongW(fg, GWL_EXSTYLE, orig_ex);
+            let _ = SetWindowPos(
+                fg,
+                HWND_TOP,
+                orig_rect.left,
+                orig_rect.top,
+                orig_rect.right - orig_rect.left,
+                orig_rect.bottom - orig_rect.top,
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+        }
+        let msg = "Обычный режим окна восстановлен.".to_string();
+        let _ = app.emit("borderless-toggled", &msg);
+        return Ok(msg);
+    }
+
+    let mut orig_rect = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(fg, &mut orig_rect);
+    }
+    let orig_style = unsafe { GetWindowLongW(fg, GWL_STYLE) };
+    let orig_ex = unsafe { GetWindowLongW(fg, GWL_EXSTYLE) };
+
+    let monitor = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut mi) }.as_bool() {
+        return Err("Не удалось определить размеры монитора.".to_string());
+    }
+    let rc = mi.rcMonitor;
+
+    let strip_style =
+        (WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_SYSMENU.0)
+            as i32;
+    let strip_ex = (WS_EX_DLGMODALFRAME.0 | WS_EX_WINDOWEDGE.0) as i32;
+
+    map.insert(key, (orig_style, orig_ex, orig_rect));
+    unsafe {
+        SetWindowLongW(fg, GWL_STYLE, orig_style & !strip_style);
+        SetWindowLongW(fg, GWL_EXSTYLE, orig_ex & !strip_ex);
+        let _ = SetWindowPos(
+            fg,
+            HWND_TOP,
+            rc.left,
+            rc.top,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        );
+    }
+
+    let msg = "Окно переведено в полный экран без рамок!".to_string();
+    let _ = app.emit("borderless-toggled", &msg);
+    Ok(msg)
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+pub fn toggle_foreground_borderless(_app: AppHandle) -> Result<String, String> {
+    Err("Доступно только на Windows.".to_string())
+}
+
+// ---------- PC Shutdown Timer & Network-Idle Auto-Shutdown ----------
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ShutdownTimerState {
+    pub active: bool,
+    pub mode: String,
+    pub remaining_seconds: u64,
+    pub low_speed_seconds: u64,
+    pub threshold_kbps: u64,
+    pub current_down_kbps: f64,
+}
+
+static SHUTDOWN_STATE: Lazy<Mutex<ShutdownTimerState>> =
+    Lazy::new(|| Mutex::new(ShutdownTimerState::default()));
+static SHUTDOWN_TASK_GEN: Lazy<Mutex<u64>> = Lazy::new(|| Mutex::new(0));
+
+#[tauri::command]
+pub fn get_shutdown_timer() -> ShutdownTimerState {
+    SHUTDOWN_STATE
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn cancel_shutdown_timer(app: AppHandle) -> ShutdownTimerState {
+    if let Ok(mut gen) = SHUTDOWN_TASK_GEN.lock() {
+        *gen = gen.wrapping_add(1);
+    }
+    let _ = silent_command("shutdown").arg("/a").output();
+    let reset = ShutdownTimerState {
+        active: false,
+        mode: "none".to_string(),
+        ..Default::default()
+    };
+    if let Ok(mut st) = SHUTDOWN_STATE.lock() {
+        *st = reset.clone();
+    }
+    let _ = app.emit("shutdown-timer-tick", &reset);
+    reset
+}
+
+#[tauri::command]
+pub fn start_shutdown_countdown(app: AppHandle, minutes: u32) -> ShutdownTimerState {
+    let secs = (minutes.max(1) as u64) * 60;
+    let gen_id = if let Ok(mut gen) = SHUTDOWN_TASK_GEN.lock() {
+        *gen = gen.wrapping_add(1);
+        *gen
+    } else {
+        1
+    };
+
+    let init = ShutdownTimerState {
+        active: true,
+        mode: "countdown".to_string(),
+        remaining_seconds: secs,
+        low_speed_seconds: 0,
+        threshold_kbps: 0,
+        current_down_kbps: 0.0,
+    };
+    if let Ok(mut st) = SHUTDOWN_STATE.lock() {
+        *st = init.clone();
+    }
+    let _ = app.emit("shutdown-timer-tick", &init);
+
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let current_gen = SHUTDOWN_TASK_GEN.lock().map(|g| *g).unwrap_or(0);
+            if current_gen != gen_id {
+                break;
+            }
+            let mut should_shutdown = false;
+            let snapshot = {
+                let Ok(mut st) = SHUTDOWN_STATE.lock() else {
+                    break;
+                };
+                if !st.active || st.mode != "countdown" {
+                    break;
+                }
+                if st.remaining_seconds > 1 {
+                    st.remaining_seconds -= 1;
+                } else {
+                    st.remaining_seconds = 0;
+                    st.active = false;
+                    should_shutdown = true;
+                }
+                st.clone()
+            };
+            let _ = app.emit("shutdown-timer-tick", &snapshot);
+            if should_shutdown {
+                let _ = silent_command("shutdown").args(["/s", "/t", "15"]).status();
+                break;
+            }
+        }
+    });
+
+    init
+}
+
+#[tauri::command]
+pub fn start_shutdown_on_download_done(
+    app: AppHandle,
+    threshold_kbps: Option<u64>,
+) -> ShutdownTimerState {
+    let thresh = threshold_kbps.unwrap_or(200).max(50);
+    let gen_id = if let Ok(mut gen) = SHUTDOWN_TASK_GEN.lock() {
+        *gen = gen.wrapping_add(1);
+        *gen
+    } else {
+        1
+    };
+
+    let init = ShutdownTimerState {
+        active: true,
+        mode: "download_finish".to_string(),
+        remaining_seconds: 180,
+        low_speed_seconds: 0,
+        threshold_kbps: thresh,
+        current_down_kbps: 0.0,
+    };
+    if let Ok(mut st) = SHUTDOWN_STATE.lock() {
+        *st = init.clone();
+    }
+    let _ = app.emit("shutdown-timer-tick", &init);
+
+    tauri::async_runtime::spawn(async move {
+        let mut networks = Networks::new_with_refreshed_list();
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let current_gen = SHUTDOWN_TASK_GEN.lock().map(|g| *g).unwrap_or(0);
+            if current_gen != gen_id {
+                break;
+            }
+            networks.refresh(true);
+            let mut down_bytes = 0u64;
+            for (_name, data) in &networks {
+                down_bytes = down_bytes.saturating_add(data.received());
+            }
+            let down_kbps = (down_bytes as f64) / 1024.0;
+
+            let mut should_shutdown = false;
+            let snapshot = {
+                let Ok(mut st) = SHUTDOWN_STATE.lock() else {
+                    break;
+                };
+                if !st.active || st.mode != "download_finish" {
+                    break;
+                }
+                st.current_down_kbps = (down_kbps * 10.0).round() / 10.0;
+                if down_kbps < st.threshold_kbps as f64 {
+                    st.low_speed_seconds = st.low_speed_seconds.saturating_add(1);
+                } else {
+                    st.low_speed_seconds = 0;
+                }
+                st.remaining_seconds = 180u64.saturating_sub(st.low_speed_seconds);
+                if st.low_speed_seconds >= 180 {
+                    st.active = false;
+                    should_shutdown = true;
+                }
+                st.clone()
+            };
+            let _ = app.emit("shutdown-timer-tick", &snapshot);
+            if should_shutdown {
+                let _ = silent_command("shutdown").args(["/s", "/t", "30"]).status();
+                break;
+            }
+        }
+    });
+
+    init
 }

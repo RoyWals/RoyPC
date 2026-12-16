@@ -13,6 +13,7 @@ export interface AppSettings {
   hotkeyMain: string;
   hotkeyOverlay: string;
   hotkeyHud: string;
+  hotkeyBorderless: string;
   overlaySide: 'left' | 'right';
   hudCorner: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
   hudOpacity: number;
@@ -23,6 +24,9 @@ export interface AppSettings {
   hudShowNet: boolean;
   gameModeAppsToClose: string[];
   nvidiaCleanupDays: number;
+  healthAlertsEnabled: boolean;
+  alertGpuTempC: number;
+  alertLowDiskGb: number;
 }
 
 export interface CatalogApp {
@@ -252,6 +256,36 @@ export interface GameLibraryResponse {
   steamProfilePrivate: boolean;
 }
 
+export interface GamingNote {
+  id: string;
+  title: string;
+  content: string;
+  updatedAt: number;
+}
+
+export interface ShutdownTimerState {
+  active: boolean;
+  mode: 'countdown' | 'download_finish' | 'none';
+  remainingSeconds: number;
+  lowSpeedSeconds: number;
+  thresholdKbps: number;
+  currentDownKbps: number;
+}
+
+export interface DiskUsageEntry {
+  name: string;
+  path: string;
+  sizeBytes: number;
+  isDir: boolean;
+}
+
+export interface DiskAnalysisResult {
+  rootPath: string;
+  totalScannedBytes: number;
+  topFolders: DiskUsageEntry[];
+  largestFiles: DiskUsageEntry[];
+}
+
 export const isTauriEnv = (): boolean =>
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -320,6 +354,27 @@ export const api = {
   getFavoriteGames: () => invoke<GameItem[]>('get_favorite_games'),
   pickExeFile: () => invoke<string | null>('pick_exe_file'),
 
+  getGamingNotes: () => invoke<GamingNote[]>('get_gaming_notes'),
+  saveGamingNotes: (notes: GamingNote[]) =>
+    invoke<GamingNote[]>('save_gaming_notes', { notes }),
+
+  toggleBorderlessWindow: () => invoke<string>('toggle_foreground_borderless'),
+
+  getShutdownTimer: () => invoke<ShutdownTimerState>('get_shutdown_timer'),
+  startShutdownCountdown: (minutes: number) =>
+    invoke<ShutdownTimerState>('start_shutdown_countdown', { minutes }),
+  startShutdownOnDownloadDone: (thresholdKbps?: number) =>
+    invoke<ShutdownTimerState>('start_shutdown_on_download_done', {
+      thresholdKbps,
+    }),
+  cancelShutdownTimer: () =>
+    invoke<ShutdownTimerState>('cancel_shutdown_timer'),
+
+  analyzeDiskUsage: (rootPath: string) =>
+    invoke<DiskAnalysisResult>('analyze_disk_usage', { rootPath }),
+  revealInExplorer: (path: string) =>
+    invoke<void>('reveal_in_explorer', { path }),
+
   toggleMainWindow: () => invoke<void>('toggle_main_window'),
   toggleOverlayWindow: () => invoke<void>('toggle_overlay_window'),
   hideOverlayWindow: () => invoke<void>('hide_overlay_window'),
@@ -361,6 +416,11 @@ export const api = {
 
   onGameModeChanged: (cb: (s: GameModeStatus) => void): Promise<UnlistenFn> =>
     listen<GameModeStatus>('game-mode-changed', (e) => cb(e.payload)),
+
+  onShutdownTimerTick: (
+    cb: (s: ShutdownTimerState) => void,
+  ): Promise<UnlistenFn> =>
+    listen<ShutdownTimerState>('shutdown-timer-tick', (e) => cb(e.payload)),
 };
 
 export function formatBytes(bytes: number): string {

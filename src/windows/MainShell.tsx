@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Download,
   Gamepad2,
   LayoutGrid,
@@ -52,8 +53,10 @@ const NAV_ITEMS: { id: NavTab; label: string; icon: typeof LayoutGrid }[] = [
 
 export function MainShell() {
   const [tab, setTab] = useState<NavTab>('games');
-  const [appVersion, setAppVersion] = useState('1.2.1');
+  const [appVersion, setAppVersion] = useState('1.3.0');
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [dismissedGpuAlert, setDismissedGpuAlert] = useState(false);
+  const [dismissedDiskAlert, setDismissedDiskAlert] = useState(false);
   const [showIntro, setShowIntro] = useState(false);
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
@@ -158,7 +161,22 @@ export function MainShell() {
       }
     });
 
-    return () => {
+    const gpuOverheat =
+    (settings?.healthAlertsEnabled ?? true) &&
+    !dismissedGpuAlert &&
+    telemetry?.gpuTempC != null &&
+    telemetry.gpuTempC >= (settings?.alertGpuTempC ?? 85);
+
+  const systemDisk = telemetry?.disks.find((d) =>
+    d.mountPoint.toUpperCase().startsWith('C:'),
+  );
+  const lowDiskSpace =
+    (settings?.healthAlertsEnabled ?? true) &&
+    !dismissedDiskAlert &&
+    systemDisk != null &&
+    systemDisk.freeGb <= (settings?.alertLowDiskGb ?? 15);
+
+  return () => {
       unlistenTel.then((u) => u());
       unlistenUpd.then((u) => u());
       unlistenProg.then((u) => u());
@@ -265,6 +283,21 @@ export function MainShell() {
     }
   }, []);
 
+  const gpuOverheat =
+    (settings?.healthAlertsEnabled ?? true) &&
+    !dismissedGpuAlert &&
+    telemetry?.gpuTempC != null &&
+    telemetry.gpuTempC >= (settings?.alertGpuTempC ?? 85);
+
+  const systemDisk = telemetry?.disks.find((d) =>
+    d.mountPoint.toUpperCase().startsWith('C:'),
+  );
+  const lowDiskSpace =
+    (settings?.healthAlertsEnabled ?? true) &&
+    !dismissedDiskAlert &&
+    systemDisk != null &&
+    systemDisk.freeGb <= (settings?.alertLowDiskGb ?? 15);
+
   return (
     <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-[#060608] text-zinc-100">
       {/* Custom Frameless Titlebar */}
@@ -349,7 +382,22 @@ export function MainShell() {
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = tab === item.id;
-              return (
+              const gpuOverheat =
+    (settings?.healthAlertsEnabled ?? true) &&
+    !dismissedGpuAlert &&
+    telemetry?.gpuTempC != null &&
+    telemetry.gpuTempC >= (settings?.alertGpuTempC ?? 85);
+
+  const systemDisk = telemetry?.disks.find((d) =>
+    d.mountPoint.toUpperCase().startsWith('C:'),
+  );
+  const lowDiskSpace =
+    (settings?.healthAlertsEnabled ?? true) &&
+    !dismissedDiskAlert &&
+    systemDisk != null &&
+    systemDisk.freeGb <= (settings?.alertLowDiskGb ?? 15);
+
+  return (
                 <button
                   key={item.id}
                   onClick={() => setTab(item.id)}
@@ -424,7 +472,48 @@ export function MainShell() {
         </aside>
 
         {/* Active Page */}
-        <main className="min-w-0 flex-1 bg-gradient-to-br from-[#07060B] via-[#060608] to-[#0C0914] p-6">
+        <main className="flex min-w-0 flex-1 flex-col bg-gradient-to-br from-[#07060B] via-[#060608] to-[#0C0914] p-6">
+          {(gpuOverheat || lowDiskSpace) && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-500/35 bg-amber-950/30 px-4 py-2.5 text-xs text-amber-100">
+              <div className="flex flex-wrap items-center gap-3">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+                {gpuOverheat && (
+                  <span>
+                    Видеокарта нагрелась до{' '}
+                    <b>{telemetry?.gpuTempC}°C</b> — проверьте охлаждение.
+                  </span>
+                )}
+                {lowDiskSpace && (
+                  <span>
+                    На диске C: осталось мало места (
+                    <b>{systemDisk?.freeGb} ГБ</b>).
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                {lowDiskSpace && (
+                  <button
+                    onClick={() => setTab('cleaner')}
+                    className="rounded-lg bg-amber-500/25 px-3 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/40"
+                  >
+                    Открыть очистку
+                  </button>
+                )}
+                <button
+                  onClick={() => {
+                    if (gpuOverheat) setDismissedGpuAlert(true);
+                    if (lowDiskSpace) setDismissedDiskAlert(true);
+                  }}
+                  className="rounded-lg p-1 text-amber-300 hover:bg-white/10"
+                  title="Скрыть"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="min-h-0 flex-1">
           {tab === 'games' && (
             <GamesPage
               library={library}
@@ -451,6 +540,7 @@ export function MainShell() {
           {tab === 'cleaner' && settings && (
             <CleanerPage
               settings={settings}
+              disks={telemetry?.disks ?? []}
               onSaveSettings={handleSaveSettings}
             />
           )}
@@ -471,6 +561,7 @@ export function MainShell() {
               onInstallUpdate={handleInstallUpdate}
             />
           )}
+          </div>
         </main>
       </div>
 
