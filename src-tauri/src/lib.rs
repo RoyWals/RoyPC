@@ -1,0 +1,249 @@
+mod apps;
+mod audio_media;
+mod cleaner;
+mod settings;
+mod system_tools;
+mod telemetry;
+mod updater;
+
+use settings::{
+    load_settings_from_disk, position_hud_window, position_overlay_window, register_hotkeys,
+    AppSettings, SettingsState,
+};
+use std::sync::Mutex;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri_plugin_global_shortcut::{Shortcut, ShortcutState};
+
+pub fn toggle_main(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let visible = win.is_visible().unwrap_or(false);
+        let minimized = win.is_minimized().unwrap_or(false);
+        if visible && !minimized {
+            let _ = win.hide();
+        } else {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }
+}
+
+pub fn toggle_overlay(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("overlay") {
+        let visible = win.is_visible().unwrap_or(false);
+        if visible {
+            let _ = win.hide();
+        } else {
+            let side = app
+                .try_state::<SettingsState>()
+                .and_then(|s| s.0.lock().ok().map(|g| g.overlay_side.clone()))
+                .unwrap_or_else(|| "left".to_string());
+            position_overlay_window(app, &side);
+            let _ = win.show();
+            let _ = win.set_focus();
+            let _ = win.emit("overlay-opened", ());
+        }
+    }
+}
+
+pub fn toggle_hud(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("hud") {
+        let visible = win.is_visible().unwrap_or(false);
+        if visible {
+            let _ = win.hide();
+        } else {
+            let corner = app
+                .try_state::<SettingsState>()
+                .and_then(|s| s.0.lock().ok().map(|g| g.hud_corner.clone()))
+                .unwrap_or_else(|| "top-left".to_string());
+            position_hud_window(app, &corner);
+            let _ = win.show();
+            let _ = win.set_ignore_cursor_events(true);
+        }
+    }
+}
+
+#[tauri::command]
+fn toggle_main_window(app: AppHandle) {
+    toggle_main(&app);
+}
+
+#[tauri::command]
+fn toggle_overlay_window(app: AppHandle) {
+    toggle_overlay(&app);
+}
+
+#[tauri::command]
+fn hide_overlay_window(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("overlay") {
+        let _ = win.hide();
+    }
+}
+
+#[tauri::command]
+fn toggle_hud_window(app: AppHandle) {
+    toggle_hud(&app);
+}
+
+#[tauri::command]
+fn get_overlay_visible(app: AppHandle) -> bool {
+    app.get_webview_window("overlay")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn get_hud_visible(app: AppHandle) -> bool {
+    app.get_webview_window("hud")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
+}
+
+fn matches_shortcut(pressed: &Shortcut, configured: &str) -> bool {
+    configured
+        .trim()
+        .parse::<Shortcut>()
+        .map(|s| s.id() == pressed.id())
+        .unwrap_or(false)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let initial_settings = load_settings_from_disk();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    let cfg: AppSettings = app
+                        .try_state::<SettingsState>()
+                        .and_then(|s| s.0.lock().ok().map(|g| g.clone()))
+                        .unwrap_or_default();
+
+                    if matches_shortcut(shortcut, &cfg.hotkey_main) {
+                        toggle_main(app);
+                    } else if matches_shortcut(shortcut, &cfg.hotkey_overlay) {
+                        toggle_overlay(app);
+                    } else if matches_shortcut(shortcut, &cfg.hotkey_hud) {
+                        toggle_hud(app);
+                    }
+                })
+                .build(),
+        )
+        .manage(SettingsState(Mutex::new(initial_settings.clone())))
+        .setup(move |app| {
+            let handle = app.handle().clone();
+
+            // Register default/saved hotkeys
+            let _ = register_hotkeys(&handle, &initial_settings);
+            position_overlay_window(&handle, &initial_settings.overlay_side);
+            position_hud_window(&handle, &initial_settings.hud_corner);
+
+            // Tray menu
+            let open_item = MenuItem::with_id(app, "open", "Открыть RoyPC", true, None::<&str>)?;
+            let overlay_item =
+                MenuItem::with_id(app, "overlay", "Боковая шторка", true, None::<&str>)?;
+            let hud_item = MenuItem::with_id(app, "hud", "Mini-HUD", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open_item, &overlay_item, &hud_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("RoyPC — Центр управления")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => toggle_main(app),
+                    "overlay" => toggle_overlay(app),
+                    "hud" => toggle_hud(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        toggle_main(tray.app_handle());
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            tray_builder.build(app)?;
+
+            // Close main window -> hide to tray when enabled
+            if let Some(main_win) = app.get_webview_window("main") {
+                let app_for_close = handle.clone();
+                main_win.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        let minimize = app_for_close
+                            .try_state::<SettingsState>()
+                            .and_then(|s| s.0.lock().ok().map(|g| g.minimize_to_tray))
+                            .unwrap_or(true);
+                        if minimize {
+                            api.prevent_close();
+                            if let Some(w) = app_for_close.get_webview_window("main") {
+                                let _ = w.hide();
+                            }
+                        }
+                    }
+                });
+            }
+
+            // Start smart background telemetry loop
+            telemetry::spawn_telemetry_loop(handle);
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            settings::get_settings,
+            settings::save_settings,
+            telemetry::get_system_specs,
+            telemetry::kill_process,
+            apps::get_catalog,
+            apps::scan_installed_and_updates,
+            apps::install_app,
+            apps::update_app,
+            apps::update_all_apps,
+            apps::uninstall_app,
+            audio_media::get_audio_sessions,
+            audio_media::set_master_volume,
+            audio_media::set_app_volume,
+            audio_media::media_control,
+            cleaner::scan_cleaner,
+            cleaner::run_cleaner,
+            system_tools::is_elevated,
+            system_tools::restart_as_admin,
+            system_tools::get_startup_items,
+            system_tools::toggle_startup_item,
+            system_tools::get_game_mode_state,
+            system_tools::set_game_mode,
+            system_tools::run_ping_check,
+            system_tools::flush_network,
+            updater::check_app_update,
+            updater::install_app_update,
+            toggle_main_window,
+            toggle_overlay_window,
+            hide_overlay_window,
+            toggle_hud_window,
+            get_overlay_visible,
+            get_hud_visible,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running RoyPC");
+}

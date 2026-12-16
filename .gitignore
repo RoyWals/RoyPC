@@ -1,0 +1,10 @@
+node_modules/
+build/
+dist/
+coverage/
+src-tauri/target/
+.DS_Store
+*.log
+*.key
+.env*
+!.env.example

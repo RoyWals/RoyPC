@@ -1,0 +1,300 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen, UnlistenFn } from '@tauri-apps/api/event';
+import { openUrl } from '@tauri-apps/plugin-opener';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+
+export interface AppSettings {
+  showIntroOnStart: boolean;
+  introSoundEnabled: boolean;
+  minimizeToTray: boolean;
+  startWithWindows: boolean;
+  hotkeyMain: string;
+  hotkeyOverlay: string;
+  hotkeyHud: string;
+  overlaySide: 'left' | 'right';
+  hudCorner: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+  hudOpacity: number;
+  hudShowCpu: boolean;
+  hudShowGpu: boolean;
+  hudShowTemp: boolean;
+  hudShowRam: boolean;
+  hudShowNet: boolean;
+  gameModeAppsToClose: string[];
+  nvidiaCleanupDays: number;
+}
+
+export interface CatalogApp {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  publisher: string;
+  website: string;
+  installType: string;
+  wingetId?: string;
+  githubRepo?: string;
+  assetPattern?: string;
+  downloadUrl?: string;
+  detectNames: string[];
+  accentColor: string;
+  iconText: string;
+}
+
+export interface CatalogPayload {
+  version: number;
+  updatedAt: string;
+  apps: CatalogApp[];
+}
+
+export interface AppStatusInfo {
+  id: string;
+  installed: boolean;
+  installedVersion?: string;
+  availableVersion?: string;
+  hasUpdate: boolean;
+}
+
+export interface AppActionProgress {
+  appId: string;
+  stage: 'downloading' | 'installing' | 'working' | 'done' | 'error';
+  percent?: number;
+  message: string;
+  error?: string;
+  vpnHint: boolean;
+}
+
+export interface ProcessItem {
+  pid: number;
+  name: string;
+  cpuPercent: number;
+  memoryMb: number;
+}
+
+export interface DiskItem {
+  name: string;
+  mountPoint: string;
+  totalGb: number;
+  freeGb: number;
+  usedPercent: number;
+}
+
+export interface TelemetrySnapshot {
+  cpuPercent: number;
+  cpuCores: number[];
+  cpuTempC?: number;
+  gpuPercent?: number;
+  gpuTempC?: number;
+  gpuVramUsedMb?: number;
+  gpuVramTotalMb?: number;
+  ramUsedGb: number;
+  ramTotalGb: number;
+  ramPercent: number;
+  netDownKbps: number;
+  netUpKbps: number;
+  disks: DiskItem[];
+  topProcesses: ProcessItem[];
+  uptimeSeconds: number;
+}
+
+export interface SystemSpecs {
+  cpuName: string;
+  cpuPhysicalCores: number;
+  cpuLogicalThreads: number;
+  gpuName: string;
+  gpuVramGb?: number;
+  ramTotalGb: number;
+  osName: string;
+  hostName: string;
+  disks: DiskItem[];
+  uptimeSeconds: number;
+  isAdmin: boolean;
+}
+
+export interface AudioSessionItem {
+  pid: number;
+  name: string;
+  volume: number;
+  muted: boolean;
+}
+
+export interface AudioOverview {
+  masterVolume: number;
+  masterMuted: boolean;
+  sessions: AudioSessionItem[];
+}
+
+export interface CleanerCategory {
+  id: string;
+  title: string;
+  description: string;
+  sizeBytes: number;
+  fileCount: number;
+  recommended: boolean;
+  requiresAdmin: boolean;
+  ageFiltered: boolean;
+}
+
+export interface CleanerReportItem {
+  id: string;
+  title: string;
+  freedBytes: number;
+  deletedFiles: number;
+  skippedFiles: number;
+}
+
+export interface CleanerResult {
+  totalFreedBytes: number;
+  totalDeletedFiles: number;
+  items: CleanerReportItem[];
+}
+
+export interface StartupItem {
+  id: string;
+  name: string;
+  command: string;
+  enabled: boolean;
+}
+
+export interface GameModeStatus {
+  active: boolean;
+  closedApps: string[];
+}
+
+export interface PingTargetResult {
+  label: string;
+  region: string;
+  host: string;
+  latencyMs?: number;
+  reachable: boolean;
+}
+
+export interface PingCheckReport {
+  targets: PingTargetResult[];
+  summary: string;
+}
+
+export interface AppUpdateInfo {
+  hasUpdate: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  releaseNotes: string;
+  releaseUrl: string;
+}
+
+export interface SelfUpdateProgress {
+  stage: string;
+  percent?: number;
+  message: string;
+}
+
+export const isTauriEnv = (): boolean =>
+  typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
+export const api = {
+  getSettings: () => invoke<AppSettings>('get_settings'),
+  saveSettings: (newSettings: AppSettings) =>
+    invoke<AppSettings>('save_settings', { newSettings }),
+
+  getCatalog: () => invoke<CatalogPayload>('get_catalog'),
+  scanInstalledAndUpdates: () =>
+    invoke<AppStatusInfo[]>('scan_installed_and_updates'),
+  installApp: (appId: string) => invoke<void>('install_app', { appId }),
+  updateApp: (appId: string) => invoke<void>('update_app', { appId }),
+  updateAllApps: (appIds: string[]) =>
+    invoke<number>('update_all_apps', { appIds }),
+  uninstallApp: (appId: string) => invoke<void>('uninstall_app', { appId }),
+
+  getSystemSpecs: () => invoke<SystemSpecs>('get_system_specs'),
+  killProcess: (pid: number) => invoke<void>('kill_process', { pid }),
+
+  getAudioSessions: () => invoke<AudioOverview>('get_audio_sessions'),
+  setMasterVolume: (level: number, muted: boolean) =>
+    invoke<void>('set_master_volume', { level, muted }),
+  setAppVolume: (pid: number, level: number, muted: boolean) =>
+    invoke<void>('set_app_volume', { pid, level, muted }),
+  mediaControl: (action: 'play_pause' | 'next' | 'prev') =>
+    invoke<void>('media_control', { action }),
+
+  scanCleaner: (nvidiaAgeDays: number) =>
+    invoke<CleanerCategory[]>('scan_cleaner', { nvidiaAgeDays }),
+  runCleaner: (categoryIds: string[], nvidiaAgeDays: number) =>
+    invoke<CleanerResult>('run_cleaner', { categoryIds, nvidiaAgeDays }),
+
+  isElevated: () => invoke<boolean>('is_elevated'),
+  restartAsAdmin: () => invoke<void>('restart_as_admin'),
+  getStartupItems: () => invoke<StartupItem[]>('get_startup_items'),
+  toggleStartupItem: (id: string, enabled: boolean) =>
+    invoke<void>('toggle_startup_item', { id, enabled }),
+  getGameModeState: () => invoke<GameModeStatus>('get_game_mode_state'),
+  setGameMode: (enabled: boolean) =>
+    invoke<GameModeStatus>('set_game_mode', { enabled }),
+  runPingCheck: () => invoke<PingCheckReport>('run_ping_check'),
+  flushNetwork: () => invoke<string>('flush_network'),
+
+  checkAppUpdate: () => invoke<AppUpdateInfo>('check_app_update'),
+  installAppUpdate: () => invoke<void>('install_app_update'),
+
+  toggleMainWindow: () => invoke<void>('toggle_main_window'),
+  toggleOverlayWindow: () => invoke<void>('toggle_overlay_window'),
+  hideOverlayWindow: () => invoke<void>('hide_overlay_window'),
+  toggleHudWindow: () => invoke<void>('toggle_hud_window'),
+  getOverlayVisible: () => invoke<boolean>('get_overlay_visible'),
+  getHudVisible: () => invoke<boolean>('get_hud_visible'),
+
+  openExternal: async (url: string) => {
+    if (isTauriEnv()) {
+      await openUrl(url);
+    } else {
+      window.open(url, '_blank');
+    }
+  },
+
+  windowControls: {
+    minimize: () => getCurrentWindow().minimize(),
+    toggleMaximize: () => getCurrentWindow().toggleMaximize(),
+    close: () => getCurrentWindow().close(),
+    startDragging: () => getCurrentWindow().startDragging(),
+  },
+
+  onTelemetry: (cb: (snap: TelemetrySnapshot) => void): Promise<UnlistenFn> =>
+    listen<TelemetrySnapshot>('telemetry-tick', (e) => cb(e.payload)),
+
+  onAppProgress: (cb: (prog: AppActionProgress) => void): Promise<UnlistenFn> =>
+    listen<AppActionProgress>('app-action-progress', (e) => cb(e.payload)),
+
+  onSelfUpdateProgress: (
+    cb: (prog: SelfUpdateProgress) => void,
+  ): Promise<UnlistenFn> =>
+    listen<SelfUpdateProgress>('self-update-progress', (e) => cb(e.payload)),
+
+  onOverlayOpened: (cb: () => void): Promise<UnlistenFn> =>
+    listen<void>('overlay-opened', () => cb()),
+
+  onSettingsUpdated: (cb: (s: AppSettings) => void): Promise<UnlistenFn> =>
+    listen<AppSettings>('settings-updated', (e) => cb(e.payload)),
+};
+
+export function formatBytes(bytes: number): string {
+  if (bytes <= 0) return '0 МБ';
+  const units = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'];
+  let idx = 0;
+  let val = bytes;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val >= 10 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
+}
+
+export function formatSpeed(kbps: number): string {
+  if (kbps >= 1024) {
+    return `${(kbps / 1024).toFixed(1)} МБ/с`;
+  }
+  return `${Math.round(kbps)} КБ/с`;
+}
+
+export function formatHotkeyDisplay(combo: string): string {
+  return combo
+    .replace('CommandOrControl', 'Ctrl')
+    .replace(/\+/g, ' + ');
+}

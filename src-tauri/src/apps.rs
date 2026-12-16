@@ -1,0 +1,679 @@
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+use tauri::{AppHandle, Emitter};
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+use winreg::RegKey;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn silent_command(program: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+const EMBEDDED_CATALOG: &str = include_str!("../../catalog.json");
+const REMOTE_CATALOG_URL: &str =
+    "https://raw.githubusercontent.com/RoyWals/RoyPC/main/catalog.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogApp {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub description: String,
+    pub publisher: String,
+    pub website: String,
+    pub install_type: String,
+    pub winget_id: Option<String>,
+    pub github_repo: Option<String>,
+    pub tag_prefix: Option<String>,
+    pub asset_pattern: Option<String>,
+    pub download_url: Option<String>,
+    pub detect_names: Vec<String>,
+    pub accent_color: String,
+    pub icon_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogPayload {
+    pub version: u32,
+    pub updated_at: String,
+    pub apps: Vec<CatalogApp>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppStatusInfo {
+    pub id: String,
+    pub installed: bool,
+    pub installed_version: Option<String>,
+    pub available_version: Option<String>,
+    pub has_update: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppActionProgress {
+    pub app_id: String,
+    pub stage: String,
+    pub percent: Option<u8>,
+    pub message: String,
+    pub error: Option<String>,
+    pub vpn_hint: bool,
+}
+
+fn emit_progress(
+    app: &AppHandle,
+    app_id: &str,
+    stage: &str,
+    percent: Option<u8>,
+    message: &str,
+    error: Option<String>,
+    vpn_hint: bool,
+) {
+    let _ = app.emit(
+        "app-action-progress",
+        AppActionProgress {
+            app_id: app_id.to_string(),
+            stage: stage.to_string(),
+            percent,
+            message: message.to_string(),
+            error,
+            vpn_hint,
+        },
+    );
+}
+
+fn is_network_blocked_error(msg: &str) -> bool {
+    let lower = msg.to_lowercase();
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connect")
+        || lower.contains("dns")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("reset")
+        || lower.contains("0x80190")
+        || lower.contains("0x80072")
+        || lower.contains("failed to download")
+        || lower.contains("could not resolve")
+}
+
+async fn load_catalog_internal() -> CatalogPayload {
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .user_agent("RoyPC/1.0")
+        .build()
+    {
+        if let Ok(resp) = client.get(REMOTE_CATALOG_URL).send().await {
+            if resp.status().is_success() {
+                if let Ok(parsed) = resp.json::<CatalogPayload>().await {
+                    if !parsed.apps.is_empty() {
+                        return parsed;
+                    }
+                }
+            }
+        }
+    }
+    serde_json::from_str::<CatalogPayload>(EMBEDDED_CATALOG).unwrap_or(CatalogPayload {
+        version: 1,
+        updated_at: "2026-12-16".to_string(),
+        apps: Vec::new(),
+    })
+}
+
+#[tauri::command]
+pub async fn get_catalog() -> CatalogPayload {
+    load_catalog_internal().await
+}
+
+fn scan_registry_installed() -> Vec<(String, Option<String>)> {
+    let mut found = Vec::new();
+    let paths = [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+    ];
+
+    for (root, path) in paths {
+        if let Ok(key) = RegKey::predef(root).open_subkey_with_flags(path, KEY_READ) {
+            for sub_name in key.enum_keys().flatten() {
+                if let Ok(sub) = key.open_subkey_with_flags(&sub_name, KEY_READ) {
+                    if let Ok(display_name) = sub.get_value::<String, _>("DisplayName") {
+                        let ver = sub.get_value::<String, _>("DisplayVersion").ok();
+                        found.push((display_name.trim().to_string(), ver));
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+fn parse_winget_table(output: &str) -> Vec<(String, String, String, String)> {
+    // Returns (name, id, version, available)
+    let mut rows = Vec::new();
+    let lines: Vec<&str> = output.lines().collect();
+    let sep_idx = lines
+        .iter()
+        .position(|l| l.trim().starts_with("---"));
+    let Some(idx) = sep_idx else {
+        return rows;
+    };
+    if idx == 0 {
+        return rows;
+    }
+    for line in lines.iter().skip(idx + 1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() >= 3 {
+            // Heuristic: winget IDs always contain a dot or are MSStore IDs
+            if let Some(id_pos) = cols.iter().position(|c| c.contains('.') || c.starts_with("XP")) {
+                let name = cols[..id_pos].join(" ");
+                let id = cols[id_pos].to_string();
+                let ver = cols.get(id_pos + 1).copied().unwrap_or("").to_string();
+                let avail = cols.get(id_pos + 2).copied().unwrap_or("").to_string();
+                rows.push((name, id, ver, avail));
+            }
+        }
+    }
+    rows
+}
+
+#[tauri::command]
+pub async fn scan_installed_and_updates() -> Vec<AppStatusInfo> {
+    let catalog = load_catalog_internal().await;
+    let reg_entries = tokio::task::spawn_blocking(scan_registry_installed)
+        .await
+        .unwrap_or_default();
+
+    let winget_list_out = tokio::task::spawn_blocking(|| {
+        silent_command("winget")
+            .args(["list", "--accept-source-agreements", "--disable-interactivity"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+
+    let winget_upgrade_out = tokio::task::spawn_blocking(|| {
+        silent_command("winget")
+            .args(["upgrade", "--accept-source-agreements", "--disable-interactivity"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+
+    let installed_winget = parse_winget_table(&winget_list_out);
+    let upgrade_winget = parse_winget_table(&winget_upgrade_out);
+
+    let mut upgrade_by_id: HashMap<String, (String, String)> = HashMap::new();
+    for (_name, id, ver, avail) in &upgrade_winget {
+        if !avail.is_empty() && avail != "winget" && avail != "msstore" {
+            upgrade_by_id.insert(id.to_lowercase(), (ver.clone(), avail.clone()));
+        }
+    }
+
+    let mut installed_by_id: HashMap<String, String> = HashMap::new();
+    for (_name, id, ver, _avail) in &installed_winget {
+        installed_by_id.insert(id.to_lowercase(), ver.clone());
+    }
+
+    catalog
+        .apps
+        .into_iter()
+        .map(|app| {
+            let mut installed = false;
+            let mut installed_version: Option<String> = None;
+            let mut available_version: Option<String> = None;
+            let mut has_update = false;
+
+            if let Some(wid) = &app.winget_id {
+                let key = wid.to_lowercase();
+                if let Some(v) = installed_by_id.get(&key) {
+                    installed = true;
+                    if !v.is_empty() && v != "Unknown" {
+                        installed_version = Some(v.clone());
+                    }
+                }
+                if let Some((cur, avail)) = upgrade_by_id.get(&key) {
+                    installed = true;
+                    if installed_version.is_none() && !cur.is_empty() {
+                        installed_version = Some(cur.clone());
+                    }
+                    available_version = Some(avail.clone());
+                    has_update = true;
+                }
+            }
+
+            if !installed {
+                for (reg_name, reg_ver) in &reg_entries {
+                    let lower_reg = reg_name.to_lowercase();
+                    if app
+                        .detect_names
+                        .iter()
+                        .any(|pat| lower_reg.contains(&pat.to_lowercase()))
+                    {
+                        installed = true;
+                        installed_version = reg_ver.clone();
+                        break;
+                    }
+                }
+            }
+
+            AppStatusInfo {
+                id: app.id,
+                installed,
+                installed_version,
+                available_version,
+                has_update,
+            }
+        })
+        .collect()
+}
+
+async fn download_file_with_progress(
+    app: &AppHandle,
+    app_id: &str,
+    url: &str,
+    filename_hint: &str,
+) -> Result<PathBuf, (String, bool)> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .user_agent("RoyPC/1.0")
+        .build()
+        .map_err(|e| (format!("Ошибка сети: {e}"), false))?;
+
+    let resp = client.get(url).send().await.map_err(|e| {
+        let msg = e.to_string();
+        let vpn = is_network_blocked_error(&msg);
+        (
+            if vpn {
+                "Не удалось подключиться к серверу загрузки — возможно, нужен VPN.".to_string()
+            } else {
+                format!("Ошибка загрузки: {msg}")
+            },
+            vpn,
+        )
+    })?;
+
+    if !resp.status().is_success() {
+        return Err((
+            format!("Сервер вернул ошибку ({})", resp.status().as_u16()),
+            false,
+        ));
+    }
+
+    let total = resp.content_length();
+    let dest = std::env::temp_dir().join("RoyPC_Downloads").join(filename_hint);
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let mut file = std::fs::File::create(&dest)
+        .map_err(|e| (format!("Не удалось создать временный файл: {e}"), false))?;
+
+    let mut stream = resp.bytes_stream();
+    let mut downloaded: u64 = 0;
+    let mut last_pct: u8 = 0;
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| {
+            let msg = e.to_string();
+            let vpn = is_network_blocked_error(&msg);
+            (
+                if vpn {
+                    "Соединение прервалось при загрузке — возможно, нужен VPN.".to_string()
+                } else {
+                    format!("Ошибка при скачивании: {msg}")
+                },
+                vpn,
+            )
+        })?;
+        file.write_all(&bytes)
+            .map_err(|e| (format!("Ошибка записи файла: {e}"), false))?;
+        downloaded += bytes.len() as u64;
+        if let Some(t) = total {
+            if t > 0 {
+                let pct = ((downloaded * 75) / t).min(75) as u8 + 10;
+                if pct >= last_pct + 4 {
+                    last_pct = pct;
+                    emit_progress(
+                        app,
+                        app_id,
+                        "downloading",
+                        Some(pct),
+                        &format!("Скачивание... {pct}%"),
+                        None,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(dest)
+}
+
+#[derive(Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    assets: Vec<GhAsset>,
+}
+
+#[derive(Deserialize)]
+struct GhAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+async fn resolve_github_asset(
+    repo: &str,
+    tag_prefix: Option<&str>,
+    asset_pattern: &str,
+) -> Result<(String, String), (String, bool)> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .user_agent("RoyPC/1.0")
+        .build()
+        .map_err(|e| (format!("Ошибка сети: {e}"), false))?;
+
+    let url = if tag_prefix.is_some() {
+        format!("https://api.github.com/repos/{repo}/releases")
+    } else {
+        format!("https://api.github.com/repos/{repo}/releases/latest")
+    };
+
+    let resp = client.get(&url).send().await.map_err(|e| {
+        let msg = e.to_string();
+        let vpn = is_network_blocked_error(&msg);
+        (
+            if vpn {
+                "Не удалось связаться с сервером загрузки — возможно, нужен VPN.".to_string()
+            } else {
+                format!("Ошибка запроса: {msg}")
+            },
+            vpn,
+        )
+    })?;
+
+    if !resp.status().is_success() {
+        return Err((
+            format!("Не удалось получить файл с сервера ({})", resp.status().as_u16()),
+            false,
+        ));
+    }
+
+    let release: GhRelease = if let Some(prefix) = tag_prefix {
+        let list: Vec<GhRelease> = resp
+            .json()
+            .await
+            .map_err(|e| (format!("Ошибка чтения ответа: {e}"), false))?;
+        list.into_iter()
+            .find(|r| r.tag_name.starts_with(prefix))
+            .ok_or_else(|| ("Подходящий релиз не найден.".to_string(), false))?
+    } else {
+        resp.json()
+            .await
+            .map_err(|e| (format!("Ошибка чтения ответа: {e}"), false))?
+    };
+
+    let asset = release
+        .assets
+        .into_iter()
+        .find(|a| a.name.eq_ignore_ascii_case(asset_pattern) || a.name.contains(asset_pattern))
+        .ok_or_else(|| ("Установщик для Windows не найден в релизе.".to_string(), false))?;
+
+    Ok((asset.browser_download_url, asset.name))
+}
+
+async fn run_winget_action(
+    app: &AppHandle,
+    app_id: &str,
+    winget_id: &str,
+    action: &str,
+) -> Result<(), String> {
+    let verb = match action {
+        "upgrade" => "Обновление",
+        "uninstall" => "Удаление",
+        _ => "Установка",
+    };
+
+    emit_progress(
+        app,
+        app_id,
+        "working",
+        Some(25),
+        &format!("{verb} программы..."),
+        None,
+        false,
+    );
+
+    let wid = winget_id.to_string();
+    let act = action.to_string();
+    let output = tokio::task::spawn_blocking(move || {
+        let mut args = vec![act.as_str(), "--id", wid.as_str(), "--exact", "--silent"];
+        if act != "uninstall" {
+            args.push("--accept-package-agreements");
+            args.push("--accept-source-agreements");
+        }
+        silent_command("winget").args(&args).output()
+    })
+    .await
+    .map_err(|e| format!("Внутренняя ошибка: {e}"))?
+    .map_err(|e| format!("Не удалось запустить системный установщик: {e}"))?;
+
+    if output.status.success() {
+        emit_progress(
+            app,
+            app_id,
+            "done",
+            Some(100),
+            "Готово!",
+            None,
+            false,
+        );
+        Ok(())
+    } else {
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let vpn = is_network_blocked_error(&combined);
+        let friendly = if vpn {
+            "Не удалось подключиться к серверу загрузки — возможно, нужен VPN.".to_string()
+        } else if combined.contains("No applicable update found") {
+            "Уже установлена актуальная версия.".to_string()
+        } else {
+            format!("{verb} не завершилось. Попробуйте ещё раз или закройте программу перед действием.")
+        };
+        emit_progress(app, app_id, "error", None, &friendly, Some(friendly.clone()), vpn);
+        Err(friendly)
+    }
+}
+
+#[tauri::command]
+pub async fn install_app(app: AppHandle, app_id: String) -> Result<(), String> {
+    let catalog = load_catalog_internal().await;
+    let item = catalog
+        .apps
+        .into_iter()
+        .find(|a| a.id == app_id)
+        .ok_or_else(|| "Программа не найдена в каталоге.".to_string())?;
+
+    if item.install_type == "winget" {
+        if let Some(wid) = item.winget_id {
+            return run_winget_action(&app, &item.id, &wid, "install").await;
+        }
+    }
+
+    emit_progress(
+        &app,
+        &item.id,
+        "downloading",
+        Some(8),
+        "Подготовка загрузки...",
+        None,
+        false,
+    );
+
+    let (url, fname) = if item.install_type == "github_release" {
+        let repo = item
+            .github_repo
+            .as_deref()
+            .ok_or_else(|| "Не указан источник загрузки.".to_string())?;
+        let pattern = item.asset_pattern.as_deref().unwrap_or(".exe");
+        match resolve_github_asset(repo, item.tag_prefix.as_deref(), pattern).await {
+            Ok(res) => res,
+            Err((msg, vpn)) => {
+                emit_progress(&app, &item.id, "error", None, &msg, Some(msg.clone()), vpn);
+                return Err(msg);
+            }
+        }
+    } else {
+        let dl = item
+            .download_url
+            .clone()
+            .ok_or_else(|| "Не указана ссылка на скачивание.".to_string())?;
+        (dl, format!("{}-setup.exe", item.id))
+    };
+
+    let file_path = match download_file_with_progress(&app, &item.id, &url, &fname).await {
+        Ok(p) => p,
+        Err((msg, vpn)) => {
+            emit_progress(&app, &item.id, "error", None, &msg, Some(msg.clone()), vpn);
+            return Err(msg);
+        }
+    };
+
+    emit_progress(
+        &app,
+        &item.id,
+        "installing",
+        Some(90),
+        "Запуск установщика...",
+        None,
+        false,
+    );
+
+    let status = tokio::task::spawn_blocking(move || {
+        silent_command(&file_path.to_string_lossy())
+            .arg("/S")
+            .status()
+            .or_else(|_| std::process::Command::new(&file_path).status())
+    })
+    .await
+    .map_err(|e| format!("Ошибка запуска: {e}"))?
+    .map_err(|e| format!("Не удалось запустить установщик: {e}"))?;
+
+    if status.success() {
+        emit_progress(&app, &item.id, "done", Some(100), "Установлено!", None, false);
+        Ok(())
+    } else {
+        let msg = "Установщик завершился с ошибкой или был отменён.".to_string();
+        emit_progress(&app, &item.id, "error", None, &msg, Some(msg.clone()), false);
+        Err(msg)
+    }
+}
+
+#[tauri::command]
+pub async fn update_app(app: AppHandle, app_id: String) -> Result<(), String> {
+    let catalog = load_catalog_internal().await;
+    let item = catalog
+        .apps
+        .into_iter()
+        .find(|a| a.id == app_id)
+        .ok_or_else(|| "Программа не найдена в каталоге.".to_string())?;
+
+    if item.install_type == "winget" {
+        if let Some(wid) = item.winget_id {
+            return run_winget_action(&app, &item.id, &wid, "upgrade").await;
+        }
+    }
+    install_app(app, app_id).await
+}
+
+#[tauri::command]
+pub async fn update_all_apps(app: AppHandle, app_ids: Vec<String>) -> Result<u32, String> {
+    let mut updated = 0u32;
+    let unique: HashSet<String> = app_ids.into_iter().collect();
+    for id in unique {
+        if update_app(app.clone(), id).await.is_ok() {
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn uninstall_app(app: AppHandle, app_id: String) -> Result<(), String> {
+    let catalog = load_catalog_internal().await;
+    let item = catalog
+        .apps
+        .into_iter()
+        .find(|a| a.id == app_id)
+        .ok_or_else(|| "Программа не найдена в каталоге.".to_string())?;
+
+    if let Some(wid) = item.winget_id {
+        return run_winget_action(&app, &item.id, &wid, "uninstall").await;
+    }
+
+    // Fallback: try winget uninstall by name
+    emit_progress(
+        &app,
+        &item.id,
+        "working",
+        Some(40),
+        "Удаление программы...",
+        None,
+        false,
+    );
+    let name = item.name.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        silent_command("winget")
+            .args(["uninstall", "--name", &name, "--silent"])
+            .output()
+    })
+    .await
+    .map_err(|e| format!("Ошибка: {e}"))?
+    .map_err(|e| format!("Не удалось запустить удаление: {e}"))?;
+
+    if out.status.success() {
+        emit_progress(&app, &item.id, "done", Some(100), "Удалено!", None, false);
+        Ok(())
+    } else {
+        let msg = "Откройте «Параметры Windows → Приложения» для завершения удаления этой программы.".to_string();
+        emit_progress(&app, &item.id, "error", None, &msg, Some(msg.clone()), false);
+        Err(msg)
+    }
+}

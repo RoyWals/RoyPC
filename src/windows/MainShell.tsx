@@ -1,0 +1,333 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Activity,
+  Download,
+  LayoutGrid,
+  Minus,
+  PanelLeft,
+  Settings,
+  Sparkles,
+  Square,
+  Trash2,
+  Wrench,
+  X,
+} from 'lucide-react';
+import { IntroSplash } from '../components/IntroSplash';
+import {
+  api,
+  AppSettings,
+  AppUpdateInfo,
+  formatHotkeyDisplay,
+  SelfUpdateProgress,
+  TelemetrySnapshot,
+} from '../lib/api';
+import { AppsPage } from '../pages/AppsPage';
+import { CleanerPage } from '../pages/CleanerPage';
+import { MonitorPage } from '../pages/MonitorPage';
+import { SettingsPage } from '../pages/SettingsPage';
+import { ToolsPage } from '../pages/ToolsPage';
+
+type NavTab = 'apps' | 'monitor' | 'cleaner' | 'tools' | 'settings';
+
+const NAV_ITEMS: { id: NavTab; label: string; icon: typeof LayoutGrid }[] = [
+  { id: 'apps', label: 'Приложения', icon: LayoutGrid },
+  { id: 'monitor', label: 'Мониторинг', icon: Activity },
+  { id: 'cleaner', label: 'Очистка ПК', icon: Trash2 },
+  { id: 'tools', label: 'Утилиты', icon: Wrench },
+  { id: 'settings', label: 'Настройки', icon: Settings },
+];
+
+export function MainShell() {
+  const [tab, setTab] = useState<NavTab>('apps');
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [showIntro, setShowIntro] = useState(false);
+  const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [selfUpdating, setSelfUpdating] = useState<SelfUpdateProgress | null>(
+    null,
+  );
+  const [updateErr, setUpdateErr] = useState<string | null>(null);
+
+  const checkUpdates = useCallback(async () => {
+    try {
+      const info = await api.checkAppUpdate();
+      setUpdateInfo(info);
+    } catch {
+      // ignore offline
+    }
+  }, []);
+
+  useEffect(() => {
+    api
+      .getSettings()
+      .then((cfg) => {
+        setSettings(cfg);
+        if (cfg.showIntroOnStart) {
+          setShowIntro(true);
+        }
+      })
+      .catch(() => {});
+
+    checkUpdates();
+
+    const unlistenTel = api.onTelemetry(setTelemetry);
+    const unlistenUpd = api.onSelfUpdateProgress(setSelfUpdating);
+    return () => {
+      unlistenTel.then((u) => u());
+      unlistenUpd.then((u) => u());
+    };
+  }, [checkUpdates]);
+
+  const handleSaveSettings = useCallback(async (next: AppSettings) => {
+    const saved = await api.saveSettings(next);
+    setSettings(saved);
+  }, []);
+
+  const handleInstallUpdate = useCallback(async () => {
+    setUpdateErr(null);
+    setSelfUpdating({
+      stage: 'checking',
+      percent: 10,
+      message: 'Подключение к GitHub...',
+    });
+    try {
+      await api.installAppUpdate();
+    } catch (e) {
+      setSelfUpdating(null);
+      setUpdateErr(String(e));
+    }
+  }, []);
+
+  return (
+    <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-[#060608] text-zinc-100">
+      {/* Custom Frameless Titlebar */}
+      <header
+        onMouseDown={(e) => {
+          if ((e.target as HTMLElement).closest('button')) return;
+          api.windowControls.startDragging();
+        }}
+        className="flex h-11 shrink-0 items-center justify-between border-b border-white/8 bg-[#09080F] px-3.5"
+      >
+        <div className="flex items-center gap-2.5">
+          <img
+            src="/assets/aistudio/RoyWalss_65458616.jpg"
+            alt="RoyWals"
+            className="h-6 w-6 rounded-md border border-white/15 object-cover"
+          />
+          <span className="font-display text-sm font-semibold tracking-wider text-white">
+            ROYPC
+          </span>
+          <span className="rounded-md bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-300">
+            v{updateInfo?.currentVersion ?? '1.0.0'}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {updateInfo?.hasUpdate && (
+            <button
+              onClick={handleInstallUpdate}
+              className="animate-update-glow flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-violet-600 to-rose-600 px-3 py-1 text-[11px] font-semibold text-white transition hover:brightness-110"
+            >
+              <Sparkles className="h-3 w-3" />
+              Вышла v{updateInfo.latestVersion} — Обновить
+            </button>
+          )}
+
+          <button
+            onClick={() => api.toggleOverlayWindow()}
+            className="hidden sm:flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-zinc-300 transition hover:border-violet-500/40 hover:text-white"
+            title="Открыть боковую шторку поверх игр"
+          >
+            <PanelLeft className="h-3 w-3 text-violet-400" />
+            Шторка (
+            {settings
+              ? formatHotkeyDisplay(settings.hotkeyOverlay)
+              : 'Ctrl + Alt + O'}
+            )
+          </button>
+
+          <div className="ml-1 flex items-center gap-1">
+            <button
+              onClick={() => api.windowControls.minimize()}
+              className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/10 hover:text-white"
+              title="Свернуть"
+            >
+              <Minus className="h-3.5 w-3.5" />
+            </button>
+            <button
+              onClick={() => api.windowControls.toggleMaximize()}
+              className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/10 hover:text-white"
+              title="Развернуть"
+            >
+              <Square className="h-3 w-3" />
+            </button>
+            <button
+              onClick={() => api.windowControls.close()}
+              className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-rose-600/80 hover:text-white"
+              title={
+                settings?.minimizeToTray ? 'Свернуть в трей' : 'Закрыть'
+              }
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Body */}
+      <div className="flex min-h-0 flex-1">
+        {/* Sidebar */}
+        <aside className="flex w-52 shrink-0 flex-col justify-between border-r border-white/8 bg-[#09080E] p-3">
+          <nav className="space-y-1">
+            {NAV_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setTab(item.id)}
+                  className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-xs font-semibold transition ${
+                    active
+                      ? 'border border-violet-500/35 bg-gradient-to-r from-violet-600/25 to-rose-600/10 text-white shadow-sm'
+                      : 'border border-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
+                  }`}
+                >
+                  <Icon
+                    className={`h-4 w-4 ${
+                      active ? 'text-violet-400' : 'text-zinc-500'
+                    }`}
+                  />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Bottom live mini-summary & update card */}
+          <div className="space-y-2.5">
+            {updateInfo?.hasUpdate && (
+              <div className="animate-update-glow rounded-xl border border-rose-500/40 bg-gradient-to-br from-violet-950/60 to-rose-950/40 p-3">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                  <Download className="h-3.5 w-3.5 text-rose-400" />
+                  Обновление v{updateInfo.latestVersion}
+                </div>
+                <p className="mt-1 text-[11px] text-zinc-300">
+                  Новая версия уже на GitHub.
+                </p>
+                <button
+                  onClick={handleInstallUpdate}
+                  className="mt-2 w-full rounded-lg bg-gradient-to-r from-violet-600 to-rose-600 py-1.5 text-[11px] font-semibold text-white hover:brightness-110"
+                >
+                  Обновить в 1 клик
+                </button>
+              </div>
+            )}
+
+            <div className="rounded-xl border border-white/6 bg-black/35 p-3 text-[11px]">
+              <div className="flex items-center justify-between text-zinc-400">
+                <span>CPU</span>
+                <span className="font-semibold text-white">
+                  {telemetry ? `${telemetry.cpuPercent.toFixed(0)}%` : '—'}
+                </span>
+              </div>
+              <div className="mt-1 flex items-center justify-between text-zinc-400">
+                <span>GPU</span>
+                <span className="font-semibold text-white">
+                  {telemetry?.gpuPercent !== undefined
+                    ? `${telemetry.gpuPercent.toFixed(0)}%`
+                    : '—'}
+                </span>
+              </div>
+              <div className="mt-1 flex items-center justify-between text-zinc-400">
+                <span>ОЗУ</span>
+                <span className="font-semibold text-white">
+                  {telemetry ? `${telemetry.ramUsedGb.toFixed(1)} ГБ` : '—'}
+                </span>
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        {/* Active Page */}
+        <main className="min-w-0 flex-1 bg-gradient-to-br from-[#07060B] via-[#060608] to-[#0C0914] p-6">
+          {tab === 'apps' && <AppsPage />}
+          {tab === 'monitor' && <MonitorPage telemetry={telemetry} />}
+          {tab === 'cleaner' && settings && (
+            <CleanerPage
+              settings={settings}
+              onSaveSettings={handleSaveSettings}
+            />
+          )}
+          {tab === 'tools' && settings && (
+            <ToolsPage
+              settings={settings}
+              onSaveSettings={handleSaveSettings}
+            />
+          )}
+          {tab === 'settings' && settings && (
+            <SettingsPage
+              settings={settings}
+              onSaveSettings={handleSaveSettings}
+              onReplayIntro={() => setShowIntro(true)}
+              updateInfo={updateInfo}
+              onCheckUpdate={checkUpdates}
+              onInstallUpdate={handleInstallUpdate}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Self-Update Progress Modal */}
+      {(selfUpdating || updateErr) && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm">
+          <div className="w-full max-w-sm rounded-2xl border border-violet-500/35 bg-[#0D0C14] p-5 shadow-2xl">
+            <h3 className="text-sm font-bold text-white">
+              Обновление RoyPC
+            </h3>
+            {updateErr ? (
+              <>
+                <p className="mt-2 text-xs text-rose-300">{updateErr}</p>
+                <div className="mt-4 flex justify-end gap-2">
+                  {updateInfo?.releaseUrl && (
+                    <button
+                      onClick={() => api.openExternal(updateInfo.releaseUrl)}
+                      className="rounded-xl bg-violet-600 px-3.5 py-2 text-xs font-semibold text-white"
+                    >
+                      Открыть на GitHub
+                    </button>
+                  )}
+                  <button
+                    onClick={() => setUpdateErr(null)}
+                    className="rounded-xl border border-white/10 px-3.5 py-2 text-xs text-zinc-300"
+                  >
+                    Закрыть
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="mt-2 text-xs text-zinc-300">
+                  {selfUpdating?.message}
+                </p>
+                <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-white/10">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-violet-500 to-rose-500 transition-all"
+                    style={{ width: `${selfUpdating?.percent ?? 40}%` }}
+                  />
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 3D Intro Splash (auto-unmounts on finish, freeing 100% GPU) */}
+      {showIntro && (
+        <IntroSplash
+          soundEnabled={settings?.introSoundEnabled ?? true}
+          onFinish={() => setShowIntro(false)}
+        />
+      )}
+    </div>
+  );
+}

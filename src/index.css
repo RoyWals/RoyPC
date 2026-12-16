@@ -1,0 +1,111 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Oswald", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Manrope", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: transparent;
+    font-family: var(--font-sans);
+    user-select: none;
+  }
+}
+
+/* Custom sleek scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(139, 92, 246, 0.28);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(139, 92, 246, 0.5);
+}
+
+/* Custom range slider for volume mixer and settings */
+input[type="range"].roy-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].roy-slider::-webkit-slider-runnable-track {
+  height: 5px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+input[type="range"].roy-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #a78bfa;
+  border: 2px solid #0b0a11;
+  margin-top: -4.5px;
+  box-shadow: 0 0 10px rgba(139, 92, 246, 0.6);
+  transition: transform 140ms ease;
+}
+
+input[type="range"].roy-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.16);
+}
+
+@keyframes overlaySlideInLeft {
+  from {
+    opacity: 0;
+    transform: translate3d(-24px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes overlaySlideInRight {
+  from {
+    opacity: 0;
+    transform: translate3d(24px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-slide-left {
+  animation: overlaySlideInLeft 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-slide-right {
+  animation: overlaySlideInRight 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes updateGlow {
+  0%, 100% {
+    box-shadow: 0 0 14px rgba(139, 92, 246, 0.35), 0 0 4px rgba(225, 29, 72, 0.25);
+  }
+  50% {
+    box-shadow: 0 0 24px rgba(139, 92, 246, 0.65), 0 0 10px rgba(225, 29, 72, 0.45);
+  }
+}
+
+.animate-update-glow {
+  animation: updateGlow 2.4s ease-in-out infinite;
+}
