@@ -18,9 +18,14 @@ export function HudWindow() {
   }, []);
 
   const opacity = (settings?.hudOpacity ?? 88) / 100;
+  const alignRight = settings?.hudCorner.includes('right') ?? false;
 
   return (
-    <div className="flex h-screen w-screen items-center justify-start bg-transparent p-1 pointer-events-none">
+    <div
+      className={`flex h-screen w-screen items-center ${
+        alignRight ? 'justify-end' : 'justify-start'
+      } bg-transparent p-1 pointer-events-none`}
+    >
       <div
         style={{ opacity }}
         className="flex items-center gap-3 rounded-xl border border-violet-500/40 bg-[#090810] px-3.5 py-1.5 text-[11px] font-medium text-zinc-100 shadow-lg shadow-black/70 backdrop-blur-md"

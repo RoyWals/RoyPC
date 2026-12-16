@@ -8,7 +8,6 @@ import {
   MemoryStick,
   Network,
   Search,
-  ShieldAlert,
   Thermometer,
   XCircle,
 } from 'lucide-react';
@@ -121,16 +120,6 @@ export function MonitorPage({ telemetry }: MonitorPageProps) {
             Нагрузка в реальном времени, характеристики сборки и управление процессами
           </p>
         </div>
-
-        {specs && !specs.isAdmin && telemetry?.cpuTempC === undefined && (
-          <button
-            onClick={() => api.restartAsAdmin()}
-            className="flex items-center gap-2 rounded-xl border border-violet-500/35 bg-violet-600/15 px-3.5 py-2 text-xs font-medium text-violet-200 transition hover:bg-violet-600/25"
-          >
-            <ShieldAlert className="h-3.5 w-3.5 text-violet-400" />
-            Открыть с правами администратора (для датчиков CPU)
-          </button>
-        )}
       </div>
 
       {/* Live 4-card telemetry grid */}

@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
+  Clock,
   Download,
   ExternalLink,
+  FolderOpen,
   RefreshCw,
   Search,
   ShieldCheck,
   Sparkles,
   Trash2,
-  AlertTriangle,
+  X,
 } from 'lucide-react';
 import {
   api,
@@ -16,6 +19,7 @@ import {
   AppStatusInfo,
   CatalogApp,
 } from '../lib/api';
+import type { AppQueueJob } from '../windows/MainShell';
 
 const CATEGORIES = [
   { id: 'all', label: 'Все' },
@@ -30,56 +34,37 @@ const CATEGORIES = [
 
 type FilterTab = 'all' | 'installed' | 'updates';
 
-export function AppsPage() {
-  const [apps, setApps] = useState<CatalogApp[]>([]);
-  const [statuses, setStatuses] = useState<Record<string, AppStatusInfo>>({});
-  const [progressMap, setProgressMap] = useState<
-    Record<string, AppActionProgress>
-  >({});
+interface AppsPageProps {
+  apps: CatalogApp[];
+  statuses: Record<string, AppStatusInfo>;
+  scanning: boolean;
+  progressMap: Record<string, AppActionProgress>;
+  queue: AppQueueJob[];
+  activeJob: AppQueueJob | null;
+  onRefresh: () => void;
+  onEnqueue: (appId: string, type: 'install' | 'update' | 'uninstall') => void;
+  onUpdateAll: () => void;
+  onCancelQueued: (appId: string) => void;
+}
+
+export function AppsPage({
+  apps,
+  statuses,
+  scanning,
+  progressMap,
+  queue,
+  activeJob,
+  onRefresh,
+  onEnqueue,
+  onUpdateAll,
+  onCancelQueued,
+}: AppsPageProps) {
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('all');
   const [filterTab, setFilterTab] = useState<FilterTab>('all');
-  const [scanning, setScanning] = useState(true);
-  const [updatingAll, setUpdatingAll] = useState(false);
-
-  const refreshAll = useCallback(async () => {
-    setScanning(true);
-    try {
-      const [cat, statList] = await Promise.all([
-        api.getCatalog(),
-        api.scanInstalledAndUpdates(),
-      ]);
-      setApps(cat.apps);
-      const map: Record<string, AppStatusInfo> = {};
-      for (const s of statList) {
-        map[s.id] = s;
-      }
-      setStatuses(map);
-    } catch {
-      // keep previous state if scan fails
-    } finally {
-      setScanning(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    refreshAll();
-    const unlistenPromise = api.onAppProgress((prog) => {
-      setProgressMap((prev) => ({ ...prev, [prog.appId]: prog }));
-      if (prog.stage === 'done') {
-        setTimeout(() => {
-          api.scanInstalledAndUpdates().then((list) => {
-            const map: Record<string, AppStatusInfo> = {};
-            for (const s of list) map[s.id] = s;
-            setStatuses(map);
-          });
-        }, 700);
-      }
-    });
-    return () => {
-      unlistenPromise.then((u) => u());
-    };
-  }, [refreshAll]);
+  const [confirmUninstall, setConfirmUninstall] = useState<CatalogApp | null>(
+    null,
+  );
 
   const updatesCount = useMemo(
     () => Object.values(statuses).filter((s) => s.hasUpdate).length,
@@ -106,74 +91,6 @@ export function AppsPage() {
     });
   }, [apps, category, filterTab, search, statuses]);
 
-  const handleInstall = async (id: string) => {
-    setProgressMap((prev) => ({
-      ...prev,
-      [id]: {
-        appId: id,
-        stage: 'working',
-        percent: 12,
-        message: 'Подготовка установки...',
-        vpnHint: false,
-      },
-    }));
-    try {
-      await api.installApp(id);
-    } catch {
-      // handled via progress event
-    }
-  };
-
-  const handleUpdate = async (id: string) => {
-    setProgressMap((prev) => ({
-      ...prev,
-      [id]: {
-        appId: id,
-        stage: 'working',
-        percent: 15,
-        message: 'Обновление программы...',
-        vpnHint: false,
-      },
-    }));
-    try {
-      await api.updateApp(id);
-    } catch {
-      // handled via progress event
-    }
-  };
-
-  const handleUninstall = async (id: string) => {
-    setProgressMap((prev) => ({
-      ...prev,
-      [id]: {
-        appId: id,
-        stage: 'working',
-        percent: 30,
-        message: 'Удаление программы...',
-        vpnHint: false,
-      },
-    }));
-    try {
-      await api.uninstallApp(id);
-    } catch {
-      // handled via progress event
-    }
-  };
-
-  const handleUpdateAll = async () => {
-    const ids = Object.values(statuses)
-      .filter((s) => s.hasUpdate)
-      .map((s) => s.id);
-    if (ids.length === 0) return;
-    setUpdatingAll(true);
-    try {
-      await api.updateAllApps(ids);
-      await refreshAll();
-    } finally {
-      setUpdatingAll(false);
-    }
-  };
-
   return (
     <div className="flex h-full flex-col gap-5">
       {/* Header row */}
@@ -187,22 +104,28 @@ export function AppsPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           {updatesCount > 0 && (
             <button
-              onClick={handleUpdateAll}
-              disabled={updatingAll}
-              className="flex items-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-rose-600 px-4 py-2 text-xs font-semibold text-white shadow-lg shadow-violet-900/30 transition hover:brightness-110 disabled:opacity-50"
+              onClick={onUpdateAll}
+              className="flex items-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-rose-600 px-4 py-2 text-xs font-semibold text-white shadow-lg shadow-violet-900/30 transition hover:brightness-110"
             >
               <Sparkles className="h-3.5 w-3.5" />
-              {updatingAll
-                ? 'Обновление...'
-                : `Обновить всё (${updatesCount})`}
+              Обновить всё ({updatesCount})
             </button>
           )}
 
           <button
-            onClick={refreshAll}
+            onClick={() => api.openDownloadsFolder()}
+            className="flex items-center gap-2 rounded-xl border border-white/10 bg-[#12101B] px-3 py-2 text-xs font-medium text-zinc-300 transition hover:border-violet-500/40 hover:text-white"
+            title="Открыть папку скачанных установщиков"
+          >
+            <FolderOpen className="h-3.5 w-3.5 text-violet-400" />
+            Загрузки
+          </button>
+
+          <button
+            onClick={onRefresh}
             disabled={scanning}
             className="flex items-center gap-2 rounded-xl border border-white/10 bg-[#12101B] px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:border-violet-500/40 hover:bg-[#191625] disabled:opacity-50"
           >
@@ -290,11 +213,14 @@ export function AppsPage() {
         {filteredApps.map((app) => {
           const st = statuses[app.id];
           const prog = progressMap[app.id];
+          const isActive = activeJob?.appId === app.id;
+          const isQueued = queue.some((j) => j.appId === app.id);
           const isBusy =
-            prog &&
-            (prog.stage === 'downloading' ||
-              prog.stage === 'installing' ||
-              prog.stage === 'working');
+            isActive ||
+            (prog &&
+              (prog.stage === 'downloading' ||
+                prog.stage === 'installing' ||
+                prog.stage === 'working'));
 
           return (
             <div
@@ -376,10 +302,23 @@ export function AppsPage() {
                 )}
 
                 <div className="flex items-center justify-between gap-2">
-                  {st?.hasUpdate ? (
+                  {isQueued ? (
+                    <>
+                      <div className="flex flex-1 items-center gap-1.5 rounded-xl border border-violet-500/30 bg-violet-600/15 px-3 py-2 text-xs font-medium text-violet-200">
+                        <Clock className="h-3.5 w-3.5" />
+                        В очереди...
+                      </div>
+                      <button
+                        onClick={() => onCancelQueued(app.id)}
+                        className="flex items-center gap-1 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-zinc-300 transition hover:border-rose-500/40 hover:text-rose-300"
+                      >
+                        <X className="h-3.5 w-3.5" /> Отменить
+                      </button>
+                    </>
+                  ) : st?.hasUpdate ? (
                     <>
                       <button
-                        onClick={() => handleUpdate(app.id)}
+                        onClick={() => onEnqueue(app.id, 'update')}
                         disabled={isBusy}
                         className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-violet-600 to-rose-600 px-3 py-2 text-xs font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
                       >
@@ -388,7 +327,7 @@ export function AppsPage() {
                         {st.availableVersion ? `до ${st.availableVersion}` : ''}
                       </button>
                       <button
-                        onClick={() => handleUninstall(app.id)}
+                        onClick={() => setConfirmUninstall(app)}
                         disabled={isBusy}
                         className="rounded-xl border border-white/10 bg-white/5 p-2 text-zinc-400 transition hover:border-rose-500/40 hover:text-rose-400 disabled:opacity-50"
                         title="Удалить программу"
@@ -403,7 +342,7 @@ export function AppsPage() {
                         Установлено
                       </div>
                       <button
-                        onClick={() => handleUninstall(app.id)}
+                        onClick={() => setConfirmUninstall(app)}
                         disabled={isBusy}
                         className="rounded-xl border border-white/10 bg-white/5 p-2 text-zinc-400 transition hover:border-rose-500/40 hover:text-rose-400 disabled:opacity-50"
                         title="Удалить программу"
@@ -413,7 +352,7 @@ export function AppsPage() {
                     </>
                   ) : (
                     <button
-                      onClick={() => handleInstall(app.id)}
+                      onClick={() => onEnqueue(app.id, 'install')}
                       disabled={isBusy}
                       className="flex w-full items-center justify-center gap-2 rounded-xl border border-violet-500/35 bg-violet-600/20 px-3 py-2 text-xs font-semibold text-violet-100 transition hover:bg-violet-600/35 disabled:opacity-50"
                     >
@@ -427,6 +366,37 @@ export function AppsPage() {
           );
         })}
       </div>
+
+      {/* Delete Confirmation Modal */}
+      {confirmUninstall && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 backdrop-blur-sm">
+          <div className="w-full max-w-sm rounded-2xl border border-rose-500/35 bg-[#0D0C14] p-5 shadow-2xl">
+            <h3 className="text-sm font-bold text-white">
+              Удалить {confirmUninstall.name}?
+            </h3>
+            <p className="mt-2 text-xs leading-relaxed text-zinc-400">
+              Программа будет удалена с компьютера. Вы всегда сможете установить её снова в 1 клик.
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                onClick={() => setConfirmUninstall(null)}
+                className="rounded-xl border border-white/10 px-3.5 py-2 text-xs font-medium text-zinc-300 hover:bg-white/5"
+              >
+                Отмена
+              </button>
+              <button
+                onClick={() => {
+                  onEnqueue(confirmUninstall.id, 'uninstall');
+                  setConfirmUninstall(null);
+                }}
+                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500"
+              >
+                Удалить
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

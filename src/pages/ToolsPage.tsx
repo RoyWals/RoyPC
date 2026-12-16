@@ -37,6 +37,10 @@ export function ToolsPage({ settings, onSaveSettings }: ToolsPageProps) {
   useEffect(() => {
     api.getGameModeState().then(setGameMode).catch(() => {});
     api.getStartupItems().then(setStartup).catch(() => {});
+    const unlistenGm = api.onGameModeChanged(setGameMode);
+    return () => {
+      unlistenGm.then((u) => u());
+    };
   }, []);
 
   const toggleGameMode = async () => {

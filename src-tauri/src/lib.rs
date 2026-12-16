@@ -13,8 +13,15 @@ use settings::{
 use std::sync::Mutex;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_global_shortcut::{Shortcut, ShortcutState};
+
+struct StartedMinimizedState(pub bool);
+
+#[tauri::command]
+fn was_started_minimized(state: State<'_, StartedMinimizedState>) -> bool {
+    state.0
+}
 
 pub fn toggle_main(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
@@ -112,14 +119,23 @@ fn matches_shortcut(pressed: &Shortcut, configured: &str) -> bool {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let initial_settings = load_settings_from_disk();
+    let silent_boot = std::env::args().any(|a| a == "--autostart")
+        && initial_settings.start_minimized_on_autostart;
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
+            Some(vec!["--autostart"]),
         ))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -143,8 +159,16 @@ pub fn run() {
                 .build(),
         )
         .manage(SettingsState(Mutex::new(initial_settings.clone())))
+        .manage(StartedMinimizedState(silent_boot))
         .setup(move |app| {
             let handle = app.handle().clone();
+
+            if !silent_boot {
+                if let Some(main_win) = handle.get_webview_window("main") {
+                    let _ = main_win.show();
+                    let _ = main_win.set_focus();
+                }
+            }
 
             // Register default/saved hotkeys
             let _ = register_hotkeys(&handle, &initial_settings);
@@ -221,6 +245,8 @@ pub fn run() {
             apps::update_app,
             apps::update_all_apps,
             apps::uninstall_app,
+            apps::open_downloads_folder,
+            was_started_minimized,
             audio_media::get_audio_sessions,
             audio_media::set_master_volume,
             audio_media::set_app_volume,

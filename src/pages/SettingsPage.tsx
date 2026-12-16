@@ -17,6 +17,7 @@ import {
 } from '../lib/api';
 
 interface SettingsPageProps {
+  appVersion: string;
   settings: AppSettings;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onReplayIntro: () => void;
@@ -62,6 +63,7 @@ function HotkeyRecorder({
 }
 
 export function SettingsPage({
+  appVersion,
   settings,
   onSaveSettings,
   onReplayIntro,
@@ -333,6 +335,7 @@ export function SettingsPage({
               ['showIntroOnStart', 'Показывать заставку при старте'],
               ['introSoundEnabled', 'Звук в заставке'],
               ['startWithWindows', 'Запускать RoyPC вместе с Windows'],
+              ['startMinimizedOnAutostart', 'При автозапуске сворачивать в трей'],
               ['minimizeToTray', 'Сворачивать в трей при закрытии'],
             ] as const
           ).map(([key, label]) => (
@@ -359,7 +362,7 @@ export function SettingsPage({
         <div>
           <div className="flex items-center gap-2">
             <span className="text-sm font-bold text-white">
-              RoyPC v{updateInfo?.currentVersion ?? '1.0.0'}
+              RoyPC v{appVersion}
             </span>
             {updateInfo?.hasUpdate ? (
               <span className="inline-flex items-center gap-1 rounded-full bg-gradient-to-r from-violet-600 to-rose-600 px-2.5 py-0.5 text-[11px] font-semibold text-white">

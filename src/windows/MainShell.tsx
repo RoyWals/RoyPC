@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Download,
@@ -15,8 +15,11 @@ import {
 import { IntroSplash } from '../components/IntroSplash';
 import {
   api,
+  AppActionProgress,
   AppSettings,
+  AppStatusInfo,
   AppUpdateInfo,
+  CatalogApp,
   formatHotkeyDisplay,
   SelfUpdateProgress,
   TelemetrySnapshot,
@@ -29,6 +32,11 @@ import { ToolsPage } from '../pages/ToolsPage';
 
 type NavTab = 'apps' | 'monitor' | 'cleaner' | 'tools' | 'settings';
 
+export interface AppQueueJob {
+  appId: string;
+  type: 'install' | 'update' | 'uninstall';
+}
+
 const NAV_ITEMS: { id: NavTab; label: string; icon: typeof LayoutGrid }[] = [
   { id: 'apps', label: 'Приложения', icon: LayoutGrid },
   { id: 'monitor', label: 'Мониторинг', icon: Activity },
@@ -39,6 +47,7 @@ const NAV_ITEMS: { id: NavTab; label: string; icon: typeof LayoutGrid }[] = [
 
 export function MainShell() {
   const [tab, setTab] = useState<NavTab>('apps');
+  const [appVersion, setAppVersion] = useState('1.1.0');
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [showIntro, setShowIntro] = useState(false);
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
@@ -47,6 +56,38 @@ export function MainShell() {
     null,
   );
   const [updateErr, setUpdateErr] = useState<string | null>(null);
+
+  // Lifted App Hub state (persists across tab switches + sequential queue)
+  const [catalogApps, setCatalogApps] = useState<CatalogApp[]>([]);
+  const [appStatuses, setAppStatuses] = useState<Record<string, AppStatusInfo>>(
+    {},
+  );
+  const [scanningApps, setScanningApps] = useState(true);
+  const [progressMap, setProgressMap] = useState<
+    Record<string, AppActionProgress>
+  >({});
+  const [appQueue, setAppQueue] = useState<AppQueueJob[]>([]);
+  const [activeJob, setActiveJob] = useState<AppQueueJob | null>(null);
+
+  const refreshApps = useCallback(async () => {
+    setScanningApps(true);
+    try {
+      const [cat, statList] = await Promise.all([
+        api.getCatalog(),
+        api.scanInstalledAndUpdates(),
+      ]);
+      setCatalogApps(cat.apps);
+      const map: Record<string, AppStatusInfo> = {};
+      for (const s of statList) {
+        map[s.id] = s;
+      }
+      setAppStatuses(map);
+    } catch {
+      // keep previous state if scan fails
+    } finally {
+      setScanningApps(false);
+    }
+  }, []);
 
   const checkUpdates = useCallback(async () => {
     try {
@@ -58,25 +99,121 @@ export function MainShell() {
   }, []);
 
   useEffect(() => {
-    api
-      .getSettings()
-      .then((cfg) => {
+    api.getAppVersion().then(setAppVersion).catch(() => {});
+
+    Promise.all([api.getSettings(), api.wasStartedMinimized()])
+      .then(([cfg, silentBoot]) => {
         setSettings(cfg);
-        if (cfg.showIntroOnStart) {
+        if (cfg.showIntroOnStart && !silentBoot) {
           setShowIntro(true);
         }
       })
       .catch(() => {});
 
+    refreshApps();
     checkUpdates();
 
     const unlistenTel = api.onTelemetry(setTelemetry);
     const unlistenUpd = api.onSelfUpdateProgress(setSelfUpdating);
+    const unlistenProg = api.onAppProgress((prog) => {
+      setProgressMap((prev) => ({ ...prev, [prog.appId]: prog }));
+      if (prog.stage === 'done') {
+        setTimeout(() => {
+          api.scanInstalledAndUpdates().then((list) => {
+            const map: Record<string, AppStatusInfo> = {};
+            for (const s of list) map[s.id] = s;
+            setAppStatuses(map);
+          });
+        }, 700);
+      }
+    });
+
     return () => {
       unlistenTel.then((u) => u());
       unlistenUpd.then((u) => u());
+      unlistenProg.then((u) => u());
     };
-  }, [checkUpdates]);
+  }, [checkUpdates, refreshApps]);
+
+  // Sequential App Hub queue runner (prevents parallel Windows Installer conflicts)
+  useEffect(() => {
+    if (activeJob || appQueue.length === 0) return;
+
+    const [nextJob, ...rest] = appQueue;
+    setActiveJob(nextJob);
+    setAppQueue(rest);
+
+    const initialMsg =
+      nextJob.type === 'update'
+        ? 'Обновление программы...'
+        : nextJob.type === 'uninstall'
+          ? 'Удаление программы...'
+          : 'Подготовка установки...';
+
+    setProgressMap((prev) => ({
+      ...prev,
+      [nextJob.appId]: {
+        appId: nextJob.appId,
+        stage: 'working',
+        percent: 12,
+        message: initialMsg,
+        vpnHint: false,
+      },
+    }));
+
+    const run = async () => {
+      try {
+        if (nextJob.type === 'install') {
+          await api.installApp(nextJob.appId);
+        } else if (nextJob.type === 'update') {
+          await api.updateApp(nextJob.appId);
+        } else {
+          await api.uninstallApp(nextJob.appId);
+        }
+      } catch {
+        // handled via app-action-progress event
+      } finally {
+        setActiveJob(null);
+      }
+    };
+
+    run();
+  }, [activeJob, appQueue]);
+
+  const enqueueAppJob = useCallback(
+    (appId: string, type: 'install' | 'update' | 'uninstall') => {
+      if (activeJob?.appId === appId) return;
+      setAppQueue((prev) => {
+        if (prev.some((j) => j.appId === appId)) return prev;
+        return [...prev, { appId, type }];
+      });
+    },
+    [activeJob],
+  );
+
+  const enqueueUpdateAll = useCallback(() => {
+    const ids = Object.values(appStatuses)
+      .filter((s) => s.hasUpdate)
+      .map((s) => s.id);
+    if (ids.length === 0) return;
+    setAppQueue((prev) => {
+      const existing = new Set(prev.map((j) => j.appId));
+      if (activeJob) existing.add(activeJob.appId);
+      const additions: AppQueueJob[] = ids
+        .filter((id) => !existing.has(id))
+        .map((appId) => ({ appId, type: 'update' }));
+      return [...prev, ...additions];
+    });
+  }, [appStatuses, activeJob]);
+
+  const cancelQueuedJob = useCallback((appId: string) => {
+    setAppQueue((prev) => prev.filter((j) => j.appId !== appId));
+  }, []);
+
+  const appUpdatesCount = useMemo(
+    () => Object.values(appStatuses).filter((s) => s.hasUpdate).length,
+    [appStatuses],
+  );
 
   const handleSaveSettings = useCallback(async (next: AppSettings) => {
     const saved = await api.saveSettings(next);
@@ -118,7 +255,7 @@ export function MainShell() {
             ROYPC
           </span>
           <span className="rounded-md bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-300">
-            v{updateInfo?.currentVersion ?? '1.0.0'}
+            v{appVersion}
           </span>
         </div>
 
@@ -186,18 +323,26 @@ export function MainShell() {
                 <button
                   key={item.id}
                   onClick={() => setTab(item.id)}
-                  className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-xs font-semibold transition ${
+                  className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-xs font-semibold transition ${
                     active
                       ? 'border border-violet-500/35 bg-gradient-to-r from-violet-600/25 to-rose-600/10 text-white shadow-sm'
                       : 'border border-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
                   }`}
                 >
-                  <Icon
-                    className={`h-4 w-4 ${
-                      active ? 'text-violet-400' : 'text-zinc-500'
-                    }`}
-                  />
-                  <span>{item.label}</span>
+                  <span className="flex items-center gap-3">
+                    <Icon
+                      className={`h-4 w-4 ${
+                        active ? 'text-violet-400' : 'text-zinc-500'
+                      }`}
+                    />
+                    <span>{item.label}</span>
+                  </span>
+
+                  {item.id === 'apps' && appUpdatesCount > 0 && (
+                    <span className="rounded-full bg-rose-500 px-1.5 py-0.5 text-[10px] font-bold text-white shadow-sm shadow-rose-950">
+                      {appUpdatesCount}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -250,7 +395,20 @@ export function MainShell() {
 
         {/* Active Page */}
         <main className="min-w-0 flex-1 bg-gradient-to-br from-[#07060B] via-[#060608] to-[#0C0914] p-6">
-          {tab === 'apps' && <AppsPage />}
+          {tab === 'apps' && (
+            <AppsPage
+              apps={catalogApps}
+              statuses={appStatuses}
+              scanning={scanningApps}
+              progressMap={progressMap}
+              queue={appQueue}
+              activeJob={activeJob}
+              onRefresh={refreshApps}
+              onEnqueue={enqueueAppJob}
+              onUpdateAll={enqueueUpdateAll}
+              onCancelQueued={cancelQueuedJob}
+            />
+          )}
           {tab === 'monitor' && <MonitorPage telemetry={telemetry} />}
           {tab === 'cleaner' && settings && (
             <CleanerPage
@@ -266,6 +424,7 @@ export function MainShell() {
           )}
           {tab === 'settings' && settings && (
             <SettingsPage
+              appVersion={appVersion}
               settings={settings}
               onSaveSettings={handleSaveSettings}
               onReplayIntro={() => setShowIntro(true)}

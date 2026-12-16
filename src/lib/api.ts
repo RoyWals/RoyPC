@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
+import { getVersion } from '@tauri-apps/api/app';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
 export interface AppSettings {
@@ -8,6 +9,7 @@ export interface AppSettings {
   introSoundEnabled: boolean;
   minimizeToTray: boolean;
   startWithWindows: boolean;
+  startMinimizedOnAutostart: boolean;
   hotkeyMain: string;
   hotkeyOverlay: string;
   hotkeyHud: string;
@@ -203,6 +205,15 @@ export const api = {
   updateAllApps: (appIds: string[]) =>
     invoke<number>('update_all_apps', { appIds }),
   uninstallApp: (appId: string) => invoke<void>('uninstall_app', { appId }),
+  openDownloadsFolder: () => invoke<void>('open_downloads_folder'),
+  wasStartedMinimized: () => invoke<boolean>('was_started_minimized'),
+  getAppVersion: async () => {
+    try {
+      return await getVersion();
+    } catch {
+      return '1.1.0';
+    }
+  },
 
   getSystemSpecs: () => invoke<SystemSpecs>('get_system_specs'),
   killProcess: (pid: number) => invoke<void>('kill_process', { pid }),
@@ -272,6 +283,9 @@ export const api = {
 
   onSettingsUpdated: (cb: (s: AppSettings) => void): Promise<UnlistenFn> =>
     listen<AppSettings>('settings-updated', (e) => cb(e.payload)),
+
+  onGameModeChanged: (cb: (s: GameModeStatus) => void): Promise<UnlistenFn> =>
+    listen<GameModeStatus>('game-mode-changed', (e) => cb(e.payload)),
 };
 
 export function formatBytes(bytes: number): string {

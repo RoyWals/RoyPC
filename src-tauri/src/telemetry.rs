@@ -218,11 +218,45 @@ pub fn spawn_telemetry_loop(app: AppHandle) {
                 })
                 .collect();
 
+            let self_pid = std::process::id();
+            let protected_names = [
+                "system",
+                "registry",
+                "idle",
+                "memory compression",
+                "smss.exe",
+                "csrss.exe",
+                "wininit.exe",
+                "winlogon.exe",
+                "services.exe",
+                "lsass.exe",
+                "svchost.exe",
+                "dwm.exe",
+                "explorer.exe",
+                "fontdrvhost.exe",
+                "audiodg.exe",
+                "conhost.exe",
+                "searchhost.exe",
+                "startmenuexperiencehost.exe",
+                "textinputhost.exe",
+                "sihost.exe",
+                "taskhostw.exe",
+                "ctfmon.exe",
+                "runtimebroker.exe",
+                "roypc.exe",
+            ];
+
             let logical_cpus = sys.cpus().len().max(1) as f32;
             let mut procs: Vec<ProcessItem> = sys
                 .processes()
                 .iter()
-                .filter(|(_, p)| p.memory() > 5 * 1024 * 1024)
+                .filter(|(pid, p)| {
+                    if pid.as_u32() == self_pid || p.memory() <= 5 * 1024 * 1024 {
+                        return false;
+                    }
+                    let lower = p.name().to_string_lossy().to_lowercase();
+                    !protected_names.contains(&lower.as_str())
+                })
                 .map(|(pid, p)| ProcessItem {
                     pid: pid.as_u32(),
                     name: p.name().to_string_lossy().to_string(),

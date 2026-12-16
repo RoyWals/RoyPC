@@ -171,14 +171,14 @@ fn scan_registry_installed() -> Vec<(String, Option<String>)> {
     found
 }
 
-fn parse_winget_table(output: &str) -> Vec<(String, String, String, String)> {
-    // Returns (name, id, version, available)
+fn parse_winget_table(
+    output: &str,
+    known_ids: &HashMap<String, String>,
+) -> Vec<(String, String, String, String)> {
+    // Returns (name, canonical_id, version, available)
     let mut rows = Vec::new();
     let lines: Vec<&str> = output.lines().collect();
-    let sep_idx = lines
-        .iter()
-        .position(|l| l.trim().starts_with("---"));
-    let Some(idx) = sep_idx else {
+    let Some(idx) = lines.iter().position(|l| l.trim().starts_with("---")) else {
         return rows;
     };
     if idx == 0 {
@@ -191,22 +191,103 @@ fn parse_winget_table(output: &str) -> Vec<(String, String, String, String)> {
         }
         let cols: Vec<&str> = trimmed.split_whitespace().collect();
         if cols.len() >= 3 {
-            // Heuristic: winget IDs always contain a dot or are MSStore IDs
-            if let Some(id_pos) = cols.iter().position(|c| c.contains('.') || c.starts_with("XP")) {
+            if let Some((id_pos, canonical)) = cols.iter().enumerate().find_map(|(i, c)| {
+                known_ids
+                    .get(&c.to_lowercase())
+                    .map(|canon| (i, canon.clone()))
+            }) {
                 let name = cols[..id_pos].join(" ");
-                let id = cols[id_pos].to_string();
                 let ver = cols.get(id_pos + 1).copied().unwrap_or("").to_string();
                 let avail = cols.get(id_pos + 2).copied().unwrap_or("").to_string();
-                rows.push((name, id, ver, avail));
+                rows.push((name, canonical, ver, avail));
             }
         }
     }
     rows
 }
 
+fn matches_detect_name(reg_name: &str, pattern: &str) -> bool {
+    let hay = reg_name.trim().to_lowercase();
+    let pat = pattern.trim().to_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    if hay == pat {
+        return true;
+    }
+    let bytes = hay.as_bytes();
+    let pat_len = pat.len();
+    let mut start = 0;
+    while let Some(pos) = hay[start..].find(&pat) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let right_idx = abs + pat_len;
+        let right_ok = right_idx >= bytes.len() || !bytes[right_idx].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn normalize_semver(raw: &str) -> Option<semver::Version> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches("desktop-")
+        .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("");
+    if let Ok(v) = semver::Version::parse(cleaned) {
+        return Some(v);
+    }
+    let parts: Vec<&str> = cleaned.split('.').collect();
+    if parts.len() == 2 {
+        return semver::Version::parse(&format!("{}.{}.0", parts[0], parts[1])).ok();
+    }
+    None
+}
+
+async fn fetch_github_latest_tag(repo: &str, tag_prefix: Option<&str>) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .user_agent("RoyPC/1.1")
+        .build()
+        .ok()?;
+    let url = if tag_prefix.is_some() {
+        format!("https://api.github.com/repos/{repo}/releases")
+    } else {
+        format!("https://api.github.com/repos/{repo}/releases/latest")
+    };
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    if let Some(prefix) = tag_prefix {
+        let list: Vec<GhRelease> = resp.json().await.ok()?;
+        list.into_iter()
+            .find(|r| r.tag_name.starts_with(prefix))
+            .map(|r| r.tag_name)
+    } else {
+        let rel: GhRelease = resp.json().await.ok()?;
+        Some(rel.tag_name)
+    }
+}
+
 #[tauri::command]
 pub async fn scan_installed_and_updates() -> Vec<AppStatusInfo> {
     let catalog = load_catalog_internal().await;
+    let known_winget_ids: HashMap<String, String> = catalog
+        .apps
+        .iter()
+        .filter_map(|a| {
+            a.winget_id
+                .as_ref()
+                .map(|w| (w.to_lowercase(), w.to_lowercase()))
+        })
+        .collect();
+
     let reg_entries = tokio::task::spawn_blocking(scan_registry_installed)
         .await
         .unwrap_or_default();
@@ -233,8 +314,8 @@ pub async fn scan_installed_and_updates() -> Vec<AppStatusInfo> {
     .await
     .unwrap_or_default();
 
-    let installed_winget = parse_winget_table(&winget_list_out);
-    let upgrade_winget = parse_winget_table(&winget_upgrade_out);
+    let installed_winget = parse_winget_table(&winget_list_out, &known_winget_ids);
+    let upgrade_winget = parse_winget_table(&winget_upgrade_out, &known_winget_ids);
 
     let mut upgrade_by_id: HashMap<String, (String, String)> = HashMap::new();
     for (_name, id, ver, avail) in &upgrade_winget {
@@ -248,9 +329,9 @@ pub async fn scan_installed_and_updates() -> Vec<AppStatusInfo> {
         installed_by_id.insert(id.to_lowercase(), ver.clone());
     }
 
-    catalog
+    let mut statuses: Vec<AppStatusInfo> = catalog
         .apps
-        .into_iter()
+        .iter()
         .map(|app| {
             let mut installed = false;
             let mut installed_version: Option<String> = None;
@@ -277,11 +358,10 @@ pub async fn scan_installed_and_updates() -> Vec<AppStatusInfo> {
 
             if !installed {
                 for (reg_name, reg_ver) in &reg_entries {
-                    let lower_reg = reg_name.to_lowercase();
                     if app
                         .detect_names
                         .iter()
-                        .any(|pat| lower_reg.contains(&pat.to_lowercase()))
+                        .any(|pat| matches_detect_name(reg_name, pat))
                     {
                         installed = true;
                         installed_version = reg_ver.clone();
@@ -291,14 +371,56 @@ pub async fn scan_installed_and_updates() -> Vec<AppStatusInfo> {
             }
 
             AppStatusInfo {
-                id: app.id,
+                id: app.id.clone(),
                 installed,
                 installed_version,
                 available_version,
                 has_update,
             }
         })
-        .collect()
+        .collect();
+
+    // Also check GitHub Release updates for installed github_release apps (Happ, INCY)
+    let gh_checks: Vec<_> = catalog
+        .apps
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, app)| {
+            if app.install_type == "github_release" && statuses[idx].installed {
+                if let Some(repo) = &app.github_repo {
+                    let repo = repo.clone();
+                    let prefix = app.tag_prefix.clone();
+                    return Some(async move {
+                        (idx, fetch_github_latest_tag(&repo, prefix.as_deref()).await)
+                    });
+                }
+            }
+            None
+        })
+        .collect();
+
+    let gh_results = futures_util::future::join_all(gh_checks).await;
+    for (idx, maybe_tag) in gh_results {
+        if let Some(tag) = maybe_tag {
+            let clean_tag = tag
+                .trim_start_matches("desktop-")
+                .trim_start_matches('v')
+                .to_string();
+            if let (Some(cur_str), Some(latest_v)) = (
+                statuses[idx].installed_version.as_deref(),
+                normalize_semver(&tag),
+            ) {
+                if let Some(cur_v) = normalize_semver(cur_str) {
+                    if latest_v > cur_v {
+                        statuses[idx].has_update = true;
+                        statuses[idx].available_version = Some(clean_tag);
+                    }
+                }
+            }
+        }
+    }
+
+    statuses
 }
 
 async fn download_file_with_progress(
@@ -586,11 +708,62 @@ pub async fn install_app(app: AppHandle, app_id: String) -> Result<(), String> {
         false,
     );
 
+    let app_id_dir = item.id.clone();
+    let installer_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        use std::io::Read;
+        let mut header = [0u8; 2];
+        if let Ok(mut f) = std::fs::File::open(&file_path) {
+            if f.read_exact(&mut header).is_ok() && &header == b"PK" {
+                let extract_dir = std::env::temp_dir()
+                    .join("RoyPC_Downloads")
+                    .join(&app_id_dir);
+                let _ = std::fs::create_dir_all(&extract_dir);
+                let file = std::fs::File::open(&file_path)
+                    .map_err(|e| format!("Не удалось открыть архив: {e}"))?;
+                let mut archive = zip::ZipArchive::new(file)
+                    .map_err(|e| format!("Не удалось распаковать архив: {e}"))?;
+                let mut found_exe: Option<PathBuf> = None;
+                for i in 0..archive.len() {
+                    let mut entry = archive
+                        .by_index(i)
+                        .map_err(|e| format!("Ошибка чтения архива: {e}"))?;
+                    let Some(enclosed) = entry.enclosed_name() else {
+                        continue;
+                    };
+                    let out_path = extract_dir.join(enclosed);
+                    if entry.is_dir() {
+                        let _ = std::fs::create_dir_all(&out_path);
+                    } else {
+                        if let Some(p) = out_path.parent() {
+                            let _ = std::fs::create_dir_all(p);
+                        }
+                        let mut outfile = std::fs::File::create(&out_path)
+                            .map_err(|e| format!("Ошибка распаковки файла: {e}"))?;
+                        std::io::copy(&mut entry, &mut outfile)
+                            .map_err(|e| format!("Ошибка копирования файла: {e}"))?;
+                        if out_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("exe"))
+                            .unwrap_or(false)
+                            && found_exe.is_none()
+                        {
+                            found_exe = Some(out_path);
+                        }
+                    }
+                }
+                return found_exe.ok_or_else(|| {
+                    "В скачанном архиве не найден установщик (.exe).".to_string()
+                });
+            }
+        }
+        Ok(file_path)
+    })
+    .await
+    .map_err(|e| format!("Ошибка подготовки установщика: {e}"))??;
+
     let status = tokio::task::spawn_blocking(move || {
-        silent_command(&file_path.to_string_lossy())
-            .arg("/S")
-            .status()
-            .or_else(|_| std::process::Command::new(&file_path).status())
+        std::process::Command::new(&installer_path).status()
     })
     .await
     .map_err(|e| format!("Ошибка запуска: {e}"))?
@@ -676,4 +849,15 @@ pub async fn uninstall_app(app: AppHandle, app_id: String) -> Result<(), String>
         emit_progress(&app, &item.id, "error", None, &msg, Some(msg.clone()), false);
         Err(msg)
     }
+}
+
+#[tauri::command]
+pub fn open_downloads_folder() -> Result<(), String> {
+    let dir = std::env::temp_dir().join("RoyPC_Downloads");
+    let _ = std::fs::create_dir_all(&dir);
+    std::process::Command::new("explorer")
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| format!("Не удалось открыть папку загрузок: {e}"))?;
+    Ok(())
 }

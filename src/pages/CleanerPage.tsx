@@ -252,11 +252,24 @@ export function CleanerPage({ settings, onSaveSettings }: CleanerPageProps) {
                   {item.title}
                 </span>
                 <span className="font-medium text-emerald-200">
-                  {formatBytes(item.freedBytes)} ({item.deletedFiles} файлов)
+                  {formatBytes(item.freedBytes)} ({item.deletedFiles} файлов
+                  {item.skippedFiles > 0
+                    ? `, пропущено ${item.skippedFiles} занятых/защищённых`
+                    : ''}
+                  )
                 </span>
               </div>
             ))}
           </div>
+          {!isAdmin && result.items.some((i) => i.skippedFiles > 0) && (
+            <button
+              onClick={() => api.restartAsAdmin()}
+              className="mt-3 inline-flex items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/15 px-3 py-1.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25"
+            >
+              <ShieldAlert className="h-3.5 w-3.5" />
+              Перезапустить от администратора для полной очистки
+            </button>
+          )}
         </div>
       )}
     </div>

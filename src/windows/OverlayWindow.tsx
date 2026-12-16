@@ -67,6 +67,7 @@ export function OverlayWindow() {
 
     const unlistenTel = api.onTelemetry(setTelemetry);
     const unlistenCfg = api.onSettingsUpdated(setSettings);
+    const unlistenGm = api.onGameModeChanged(setGameMode);
     const unlistenOpen = api.onOverlayOpened(() => {
       setAnimKey((k) => k + 1);
       refreshControls();
@@ -84,6 +85,7 @@ export function OverlayWindow() {
       window.removeEventListener('keydown', onKeyDown);
       unlistenTel.then((u) => u());
       unlistenCfg.then((u) => u());
+      unlistenGm.then((u) => u());
       unlistenOpen.then((u) => u());
     };
   }, [refreshControls]);

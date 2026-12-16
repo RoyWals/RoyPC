@@ -5,6 +5,10 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Position, State};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -12,6 +16,8 @@ pub struct AppSettings {
     pub intro_sound_enabled: bool,
     pub minimize_to_tray: bool,
     pub start_with_windows: bool,
+    #[serde(default = "default_true")]
+    pub start_minimized_on_autostart: bool,
     pub hotkey_main: String,
     pub hotkey_overlay: String,
     pub hotkey_hud: String,
@@ -34,6 +40,7 @@ impl Default for AppSettings {
             intro_sound_enabled: true,
             minimize_to_tray: true,
             start_with_windows: false,
+            start_minimized_on_autostart: true,
             hotkey_main: "CommandOrControl+Alt+R".to_string(),
             hotkey_overlay: "CommandOrControl+Alt+O".to_string(),
             hotkey_hud: "CommandOrControl+Alt+Y".to_string(),
@@ -90,8 +97,9 @@ pub fn position_overlay_window(app: &AppHandle, side: &str) {
         if let Ok(Some(monitor)) = win.primary_monitor() {
             let size = monitor.size();
             let pos = monitor.position();
-            let width = 390i32;
-            let height = (size.height as i32).min(900).max(620);
+            let scale = monitor.scale_factor();
+            let width = (390.0 * scale).round() as i32;
+            let height = ((size.height as f64).min(900.0 * scale).max(620.0 * scale)).round() as i32;
             let y = pos.y + ((size.height as i32 - height) / 2);
             let x = if side == "right" {
                 pos.x + size.width as i32 - width
@@ -109,17 +117,20 @@ pub fn position_hud_window(app: &AppHandle, corner: &str) {
         if let Ok(Some(monitor)) = win.primary_monitor() {
             let size = monitor.size();
             let pos = monitor.position();
-            let win_size = win
-                .outer_size()
-                .unwrap_or(tauri::PhysicalSize::new(440, 44));
-            let margin = 16i32;
+            let scale = monitor.scale_factor();
+            let width = (560.0 * scale).round() as u32;
+            let height = (48.0 * scale).round() as u32;
+            let _ = win.set_size(tauri::PhysicalSize::new(width, height));
+
+            let margin = (16.0 * scale).round() as i32;
+            let taskbar_offset = (48.0 * scale).round() as i32;
             let x = if corner.contains("right") {
-                pos.x + size.width as i32 - win_size.width as i32 - margin
+                pos.x + size.width as i32 - width as i32 - margin
             } else {
                 pos.x + margin
             };
             let y = if corner.contains("bottom") {
-                pos.y + size.height as i32 - win_size.height as i32 - margin - 40
+                pos.y + size.height as i32 - height as i32 - margin - taskbar_offset
             } else {
                 pos.y + margin
             };

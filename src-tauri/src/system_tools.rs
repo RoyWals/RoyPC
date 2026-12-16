@@ -3,7 +3,7 @@ use serde::Serialize;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use sysinfo::{ProcessesToUpdate, System};
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
 use winreg::RegKey;
 
@@ -222,7 +222,11 @@ pub fn get_game_mode_state() -> GameModeStatus {
 }
 
 #[tauri::command]
-pub fn set_game_mode(state: State<'_, SettingsState>, enabled: bool) -> Result<GameModeStatus, String> {
+pub fn set_game_mode(
+    app: AppHandle,
+    state: State<'_, SettingsState>,
+    enabled: bool,
+) -> Result<GameModeStatus, String> {
     let apps_to_close = state
         .0
         .lock()
@@ -258,20 +262,24 @@ pub fn set_game_mode(state: State<'_, SettingsState>, enabled: bool) -> Result<G
         gm.0 = true;
         gm.1 = prev_scheme;
         gm.2 = closed.clone();
-        Ok(GameModeStatus {
+        let status = GameModeStatus {
             active: true,
             closed_apps: closed,
-        })
+        };
+        let _ = app.emit("game-mode-changed", &status);
+        Ok(status)
     } else {
         if let Some(prev) = gm.1.take() {
             let _ = silent_command("powercfg").args(["/setactive", &prev]).status();
         }
         gm.0 = false;
         gm.2.clear();
-        Ok(GameModeStatus {
+        let status = GameModeStatus {
             active: false,
             closed_apps: Vec::new(),
-        })
+        };
+        let _ = app.emit("game-mode-changed", &status);
+        Ok(status)
     }
 }
 
