@@ -286,7 +286,7 @@ export function AppsPage({
                       <div>
                         <div className="mb-1 flex items-center justify-between text-[11px] text-violet-300">
                           <span>{prog.message}</span>
-                          {prog.percent !== undefined && (
+                          {prog.percent != null && (
                             <span>{prog.percent}%</span>
                           )}
                         </div>

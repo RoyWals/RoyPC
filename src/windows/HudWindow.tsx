@@ -45,7 +45,7 @@ export function HudWindow() {
           <span>
             <span className="text-zinc-400">GPU </span>
             <span className="font-bold text-white">
-              {telemetry?.gpuPercent !== undefined
+              {telemetry?.gpuPercent != null
                 ? `${telemetry.gpuPercent.toFixed(0)}%`
                 : '—'}
             </span>
@@ -53,7 +53,7 @@ export function HudWindow() {
         )}
 
         {(settings?.hudShowTemp ?? true) &&
-          telemetry?.gpuTempC !== undefined && (
+          telemetry?.gpuTempC != null && (
             <span className="font-bold text-amber-300">
               {telemetry.gpuTempC}°C
             </span>

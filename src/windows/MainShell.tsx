@@ -52,7 +52,7 @@ const NAV_ITEMS: { id: NavTab; label: string; icon: typeof LayoutGrid }[] = [
 
 export function MainShell() {
   const [tab, setTab] = useState<NavTab>('games');
-  const [appVersion, setAppVersion] = useState('1.2.0');
+  const [appVersion, setAppVersion] = useState('1.2.1');
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [showIntro, setShowIntro] = useState(false);
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
@@ -408,7 +408,7 @@ export function MainShell() {
               <div className="mt-1 flex items-center justify-between text-zinc-400">
                 <span>GPU</span>
                 <span className="font-semibold text-white">
-                  {telemetry?.gpuPercent !== undefined
+                  {telemetry?.gpuPercent != null
                     ? `${telemetry.gpuPercent.toFixed(0)}%`
                     : '—'}
                 </span>

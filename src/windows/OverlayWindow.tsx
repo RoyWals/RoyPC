@@ -41,23 +41,18 @@ export function OverlayWindow() {
 
   const refreshControls = useCallback(async () => {
     try {
-      const [aud, cfg, gm, hud, lib] = await Promise.all([
+      const [aud, cfg, gm, hud, favs] = await Promise.all([
         api.getAudioSessions(),
         api.getSettings(),
         api.getGameModeState(),
         api.getHudVisible(),
-        api.scanGameLibrary().catch(() => null),
+        api.getFavoriteGames().catch(() => [] as GameItem[]),
       ]);
       setAudio(aud);
       setSettings(cfg);
       setGameMode(gm);
       setHudActive(hud);
-      if (lib) {
-        const favs = lib.games
-          .filter((g) => g.installed && lib.userData.favorites.includes(g.id))
-          .slice(0, 3);
-        setFavGames(favs);
-      }
+      setFavGames(favs);
     } catch {
       // ignore transient errors
     }
@@ -156,7 +151,7 @@ export function OverlayWindow() {
               <div className="mt-0.5 text-sm font-bold text-white">
                 {telemetry ? `${telemetry.cpuPercent.toFixed(0)}%` : '—'}
               </div>
-              {telemetry?.cpuTempC !== undefined && (
+              {telemetry?.cpuTempC != null && (
                 <div className="text-[10px] text-amber-300">
                   {telemetry.cpuTempC}°C
                 </div>
@@ -168,11 +163,11 @@ export function OverlayWindow() {
                 <Activity className="h-3 w-3 text-rose-400" /> GPU
               </div>
               <div className="mt-0.5 text-sm font-bold text-white">
-                {telemetry?.gpuPercent !== undefined
+                {telemetry?.gpuPercent != null
                   ? `${telemetry.gpuPercent.toFixed(0)}%`
                   : '—'}
               </div>
-              {telemetry?.gpuTempC !== undefined && (
+              {telemetry?.gpuTempC != null && (
                 <div className="text-[10px] text-amber-300">
                   {telemetry.gpuTempC}°C
                 </div>

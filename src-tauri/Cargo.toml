@@ -1,6 +1,6 @@
 [package]
 name = "roypc"
-version = "1.2.0"
+version = "1.2.1"
 description = "RoyPC — лёгкий центр приложений, мониторинга и игрового оверлея от RoyWals Studios"
 authors = ["RoyWals Studios"]
 edition = "2021"

@@ -65,6 +65,11 @@ export function GamesPage({
   const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
   const [launchError, setLaunchError] = useState<string | null>(null);
 
+  const selectGame = (id: string | null) => {
+    setShowColPicker(false);
+    setSelectedGameId(id);
+  };
+
   // Modals
   const [showAddModal, setShowAddModal] = useState(false);
   const [addTab, setAddTab] = useState<'custom' | 'roblox' | 'minecraft'>(
@@ -72,6 +77,7 @@ export function GamesPage({
   );
   const [newName, setNewName] = useState('');
   const [newPathOrId, setNewPathOrId] = useState('');
+  const [addError, setAddError] = useState<string | null>(null);
 
   const [showNewCol, setShowNewCol] = useState(false);
   const [newColName, setNewColName] = useState('');
@@ -185,7 +191,10 @@ export function GamesPage({
   const handleAddSubmit = async () => {
     const name = newName.trim();
     const val = newPathOrId.trim();
-    if (!name || !val) return;
+    if (!name || !val) {
+      setAddError('Заполните название и путь/ссылку.');
+      return;
+    }
 
     if (addTab === 'custom') {
       await onSaveUserData({
@@ -198,7 +207,10 @@ export function GamesPage({
     } else if (addTab === 'roblox') {
       const match = val.match(/games\/(\d+)/);
       const placeId = match ? match[1] : val.replace(/\D/g, '');
-      if (!placeId) return;
+      if (!placeId) {
+        setAddError('Не найден цифровой ID плейса в ссылке Roblox.');
+        return;
+      }
       await onSaveUserData({
         ...userData,
         robloxPlaces: [
@@ -221,9 +233,24 @@ export function GamesPage({
       });
     }
 
+    setAddError(null);
     setNewName('');
     setNewPathOrId('');
     setShowAddModal(false);
+    onRefresh();
+  };
+
+  const handleRemoveCustomMinecraft = async (clientId: string) => {
+    await onSaveUserData({
+      ...userData,
+      customMinecraftClients: userData.customMinecraftClients.filter(
+        (c) => c.id !== clientId,
+      ),
+      defaultMinecraftClientId:
+        userData.defaultMinecraftClientId === clientId
+          ? undefined
+          : userData.defaultMinecraftClientId,
+    });
     onRefresh();
   };
 
@@ -395,7 +422,7 @@ export function GamesPage({
             return (
               <button
                 key={g.id}
-                onClick={() => setSelectedGameId(g.id)}
+                onClick={() => selectGame(g.id)}
                 className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition ${
                   selected
                     ? 'bg-gradient-to-r from-violet-600/30 to-rose-600/15 text-white'
@@ -443,7 +470,7 @@ export function GamesPage({
           <div className="flex items-center gap-2">
             {selectedGame && (
               <button
-                onClick={() => setSelectedGameId(null)}
+                onClick={() => selectGame(null)}
                 className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#12101B] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-violet-500/40"
               >
                 <Grid className="h-3.5 w-3.5 text-violet-400" />
@@ -511,10 +538,10 @@ export function GamesPage({
         {/* Detail View OR Steam Shelf Grid */}
         {selectedGame ? (
           <div className="flex-1 overflow-y-auto pr-1">
-            <div className="overflow-hidden rounded-2xl border border-white/10 bg-[#0D0C14]">
+            <div className="rounded-2xl border border-white/10 bg-[#0D0C14]">
               {/* Steam-style Hero Banner */}
               <div
-                className={`relative flex h-56 items-end bg-gradient-to-br ${
+                className={`relative flex h-56 items-end rounded-t-2xl bg-gradient-to-br ${
                   PLATFORM_COLORS[selectedGame.platform]
                 } p-6`}
               >
@@ -522,14 +549,14 @@ export function GamesPage({
                   <img
                     src={selectedGame.heroUrl}
                     alt={selectedGame.name}
-                    className="absolute inset-0 h-full w-full object-cover opacity-45"
+                    className="absolute inset-0 h-full w-full rounded-t-2xl object-cover opacity-45"
                     onError={(e) => {
                       (e.currentTarget as HTMLImageElement).style.display =
                         'none';
                     }}
                   />
                 )}
-                <div className="absolute inset-0 bg-gradient-to-t from-[#0D0C14] via-[#0D0C14]/50 to-transparent" />
+                <div className="absolute inset-0 rounded-t-2xl bg-gradient-to-t from-[#0D0C14] via-[#0D0C14]/50 to-transparent" />
 
                 <div className="relative z-10 flex w-full flex-wrap items-end justify-between gap-4">
                   <div>
@@ -540,12 +567,12 @@ export function GamesPage({
                       {selectedGame.name}
                     </h1>
                     <div className="mt-1 flex flex-wrap gap-3 text-xs text-zinc-300">
-                      {selectedGame.playtimeHours !== undefined && (
+                      {selectedGame.playtimeHours != null && (
                         <span>
                           Наиграно: {selectedGame.playtimeHours.toFixed(1)} ч
                         </span>
                       )}
-                      {selectedGame.sizeBytes !== undefined && (
+                      {selectedGame.sizeBytes != null && (
                         <span>
                           Размер: {formatBytes(selectedGame.sizeBytes)}
                         </span>
@@ -718,6 +745,17 @@ export function GamesPage({
                                 Основной
                               </button>
                             )}
+                            {client.source === 'custom' && (
+                              <button
+                                onClick={() =>
+                                  handleRemoveCustomMinecraft(client.id)
+                                }
+                                className="rounded-lg border border-white/10 p-1.5 text-zinc-400 hover:border-rose-500/40 hover:text-rose-400"
+                                title="Убрать клиент из списка"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
                           </div>
                         </div>
                       );
@@ -729,13 +767,13 @@ export function GamesPage({
           </div>
         ) : (
           /* Steam Shelf Poster Grid */
-          <div className="grid flex-1 grid-cols-2 gap-3.5 overflow-y-auto pr-1 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+          <div className="grid flex-1 content-start grid-cols-2 gap-3.5 overflow-y-auto pr-1 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
             {filteredGames.map((game) => {
               const isFav = userData.favorites.includes(game.id);
               return (
                 <div
                   key={game.id}
-                  onClick={() => setSelectedGameId(game.id)}
+                  onClick={() => selectGame(game.id)}
                   className={`group relative flex aspect-[2/3] cursor-pointer flex-col justify-between overflow-hidden rounded-2xl border bg-gradient-to-br ${
                     PLATFORM_COLORS[game.platform]
                   } transition duration-200 hover:-translate-y-0.5 ${
@@ -751,8 +789,15 @@ export function GamesPage({
                       loading="lazy"
                       className="absolute inset-0 h-full w-full object-cover transition duration-300 group-hover:scale-105"
                       onError={(e) => {
-                        (e.currentTarget as HTMLImageElement).style.display =
-                          'none';
+                        const img = e.currentTarget as HTMLImageElement;
+                        if (img.src.includes('library_600x900.jpg')) {
+                          img.src = img.src.replace(
+                            'library_600x900.jpg',
+                            'header.jpg',
+                          );
+                        } else {
+                          img.style.display = 'none';
+                        }
                       }}
                     />
                   )}
@@ -910,9 +955,16 @@ export function GamesPage({
               </div>
             </div>
 
+            {addError && (
+              <p className="mt-3 text-xs text-rose-400">{addError}</p>
+            )}
+
             <div className="mt-5 flex justify-end gap-2">
               <button
-                onClick={() => setShowAddModal(false)}
+                onClick={() => {
+                  setAddError(null);
+                  setShowAddModal(false);
+                }}
                 className="rounded-xl border border-white/10 px-4 py-2 text-xs text-zinc-300"
               >
                 Отмена

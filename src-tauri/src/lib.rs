@@ -252,6 +252,7 @@ pub fn run() {
             games::install_library_game,
             games::uninstall_library_game,
             games::save_library_user_data,
+            games::get_favorite_games,
             games::pick_exe_file,
             was_started_minimized,
             audio_media::get_audio_sessions,

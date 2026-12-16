@@ -1,7 +1,9 @@
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, State};
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
@@ -93,6 +95,9 @@ pub struct GameLibraryResponse {
     pub steam_detected_id: Option<String>,
     pub steam_profile_private: bool,
 }
+
+static CACHED_LIBRARY: Lazy<Mutex<Option<GameLibraryResponse>>> =
+    Lazy::new(|| Mutex::new(None));
 
 fn library_path() -> PathBuf {
     let base = std::env::var("APPDATA")
@@ -900,16 +905,20 @@ pub async fn scan_game_library() -> GameLibraryResponse {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
 
-    GameLibraryResponse {
+    let resp = GameLibraryResponse {
         games: all_games,
         user_data,
         steam_detected_id,
         steam_profile_private,
+    };
+    if let Ok(mut guard) = CACHED_LIBRARY.lock() {
+        *guard = Some(resp.clone());
     }
+    resp
 }
 
 #[cfg(windows)]
-fn shell_open_target(target: &str) -> Result<(), String> {
+fn shell_open_with_params(target: &str, params: Option<&str>) -> Result<(), String> {
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -919,13 +928,22 @@ fn shell_open_target(target: &str) -> Result<(), String> {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
+    let args_vec: Option<Vec<u16>> = params.map(|p| {
+        p.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
+    });
+    let args_ptr = args_vec
+        .as_ref()
+        .map(|v| PCWSTR(v.as_ptr()))
+        .unwrap_or(PCWSTR::null());
 
     let hinst = unsafe {
         ShellExecuteW(
             None,
             PCWSTR(verb.as_ptr()),
             PCWSTR(file.as_ptr()),
-            PCWSTR::null(),
+            args_ptr,
             PCWSTR::null(),
             SW_SHOWNORMAL,
         )
@@ -937,8 +955,36 @@ fn shell_open_target(target: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
+fn shell_open_target(target: &str) -> Result<(), String> {
+    shell_open_with_params(target, None)
+}
+
+#[cfg(windows)]
+fn shell_open_command_line(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end_quote) = rest.find('"') {
+            let exe = &rest[..end_quote];
+            let args = rest[end_quote + 1..].trim();
+            return shell_open_with_params(exe, if args.is_empty() { None } else { Some(args) });
+        }
+    }
+    if let Some(exe_idx) = trimmed.to_lowercase().find(".exe ") {
+        let exe = &trimmed[..exe_idx + 4];
+        let args = trimmed[exe_idx + 5..].trim();
+        return shell_open_with_params(exe, if args.is_empty() { None } else { Some(args) });
+    }
+    shell_open_with_params(trimmed, None)
+}
+
 #[cfg(not(windows))]
 fn shell_open_target(_target: &str) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn shell_open_command_line(_raw: &str) -> Result<(), String> {
     Ok(())
 }
 
@@ -967,14 +1013,39 @@ pub fn install_library_game(target: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn uninstall_library_game(_platform: String, target: String) -> Result<(), String> {
-    shell_open_target(&target)
+pub fn uninstall_library_game(platform: String, target: String) -> Result<(), String> {
+    if platform == "battlenet" {
+        shell_open_command_line(&target)
+    } else {
+        shell_open_target(&target)
+    }
 }
 
 #[tauri::command]
 pub fn save_library_user_data(data: LibraryUserData) -> Result<LibraryUserData, String> {
     save_user_data_to_disk(&data)?;
+    if let Ok(mut guard) = CACHED_LIBRARY.lock() {
+        if let Some(ref mut cached) = *guard {
+            cached.user_data = data.clone();
+        }
+    }
     Ok(data)
+}
+
+#[tauri::command]
+pub fn get_favorite_games() -> Vec<GameItem> {
+    let Ok(guard) = CACHED_LIBRARY.lock() else {
+        return Vec::new();
+    };
+    let Some(ref lib) = *guard else {
+        return Vec::new();
+    };
+    lib.games
+        .iter()
+        .filter(|g| g.installed && lib.user_data.favorites.contains(&g.id))
+        .take(3)
+        .cloned()
+        .collect()
 }
 
 #[tauri::command]

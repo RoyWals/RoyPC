@@ -129,7 +129,7 @@ export function MonitorPage({ telemetry }: MonitorPageProps) {
             <span className="flex items-center gap-1.5 font-medium text-zinc-200">
               <Cpu className="h-4 w-4 text-violet-400" /> Процессор
             </span>
-            {telemetry?.cpuTempC !== undefined && (
+            {telemetry?.cpuTempC != null && (
               <span className="flex items-center gap-1 text-amber-300">
                 <Thermometer className="h-3.5 w-3.5" />
                 {telemetry.cpuTempC}°C
@@ -147,7 +147,7 @@ export function MonitorPage({ telemetry }: MonitorPageProps) {
             <span className="flex items-center gap-1.5 font-medium text-zinc-200">
               <Activity className="h-4 w-4 text-rose-400" /> Видеокарта
             </span>
-            {telemetry?.gpuTempC !== undefined && (
+            {telemetry?.gpuTempC != null && (
               <span className="flex items-center gap-1 text-amber-300">
                 <Thermometer className="h-3.5 w-3.5" />
                 {telemetry.gpuTempC}°C
@@ -156,12 +156,12 @@ export function MonitorPage({ telemetry }: MonitorPageProps) {
           </div>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="text-2xl font-bold text-white">
-              {telemetry?.gpuPercent !== undefined
+              {telemetry?.gpuPercent != null
                 ? `${telemetry.gpuPercent.toFixed(0)}%`
                 : '—'}
             </span>
-            {telemetry?.gpuVramUsedMb !== undefined &&
-              telemetry?.gpuVramTotalMb !== undefined && (
+            {telemetry?.gpuVramUsedMb != null &&
+              telemetry?.gpuVramTotalMb != null && (
                 <span className="text-[11px] text-zinc-400">
                   {(telemetry.gpuVramUsedMb / 1024).toFixed(1)} /{' '}
                   {(telemetry.gpuVramTotalMb / 1024).toFixed(1)} ГБ

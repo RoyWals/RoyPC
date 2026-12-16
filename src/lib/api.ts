@@ -317,6 +317,7 @@ export const api = {
     invoke<void>('uninstall_library_game', { platform, target }),
   saveLibraryUserData: (data: LibraryUserData) =>
     invoke<LibraryUserData>('save_library_user_data', { data }),
+  getFavoriteGames: () => invoke<GameItem[]>('get_favorite_games'),
   pickExeFile: () => invoke<string | null>('pick_exe_file'),
 
   toggleMainWindow: () => invoke<void>('toggle_main_window'),
