@@ -85,6 +85,17 @@ export function GamesPage({
   const [confirmDelete, setConfirmDelete] = useState<GameItem | null>(null);
   const [showSteamOverride, setShowSteamOverride] = useState(false);
   const [steamInput, setSteamInput] = useState('');
+  const [savingData, setSavingData] = useState(false);
+
+  const safeSaveUserData = async (next: LibraryUserData) => {
+    if (!library || savingData) return;
+    setSavingData(true);
+    try {
+      await onSaveUserData(next);
+    } finally {
+      setSavingData(false);
+    }
+  };
 
   const games = library?.games ?? [];
   const userData: LibraryUserData = library?.userData ?? {
@@ -147,7 +158,7 @@ export function GamesPage({
     const nextFavs = exists
       ? userData.favorites.filter((id) => id !== gameId)
       : [...userData.favorites, gameId];
-    await onSaveUserData({ ...userData, favorites: nextFavs });
+    await safeSaveUserData({ ...userData, favorites: nextFavs });
   };
 
   const toggleGameInCollection = async (colId: string, gameId: string) => {
@@ -161,14 +172,14 @@ export function GamesPage({
           : [...c.gameIds, gameId],
       };
     });
-    await onSaveUserData({ ...userData, collections: nextCols });
+    await safeSaveUserData({ ...userData, collections: nextCols });
   };
 
   const handleCreateCollection = async () => {
     const trimmed = newColName.trim();
-    if (!trimmed) return;
-    const id = `col-${Date.now()}`;
-    await onSaveUserData({
+    if (!trimmed || !library || savingData) return;
+    const id = `col-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    await safeSaveUserData({
       ...userData,
       collections: [
         ...userData.collections,
@@ -181,7 +192,7 @@ export function GamesPage({
   };
 
   const handleDeleteCollection = async (colId: string) => {
-    await onSaveUserData({
+    await safeSaveUserData({
       ...userData,
       collections: userData.collections.filter((c) => c.id !== colId),
     });
@@ -189,6 +200,7 @@ export function GamesPage({
   };
 
   const handleAddSubmit = async () => {
+    if (!library || savingData) return;
     const name = newName.trim();
     const val = newPathOrId.trim();
     if (!name || !val) {
@@ -196,12 +208,13 @@ export function GamesPage({
       return;
     }
 
+    const uid = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     if (addTab === 'custom') {
-      await onSaveUserData({
+      await safeSaveUserData({
         ...userData,
         customGames: [
           ...userData.customGames,
-          { id: `custom-${Date.now()}`, name, exePath: val },
+          { id: `custom-${uid}`, name, exePath: val },
         ],
       });
     } else if (addTab === 'roblox') {
@@ -211,20 +224,20 @@ export function GamesPage({
         setAddError('Не найден цифровой ID плейса в ссылке Roblox.');
         return;
       }
-      await onSaveUserData({
+      await safeSaveUserData({
         ...userData,
         robloxPlaces: [
           ...userData.robloxPlaces,
-          { id: `rbx-place-${Date.now()}`, name, placeId },
+          { id: `rbx-place-${uid}`, name, placeId },
         ],
       });
     } else {
-      await onSaveUserData({
+      await safeSaveUserData({
         ...userData,
         customMinecraftClients: [
           ...userData.customMinecraftClients,
           {
-            id: `mc-${Date.now()}`,
+            id: `mc-${uid}`,
             name,
             exePath: val,
             source: 'custom',
@@ -241,7 +254,7 @@ export function GamesPage({
   };
 
   const handleRemoveCustomMinecraft = async (clientId: string) => {
-    await onSaveUserData({
+    await safeSaveUserData({
       ...userData,
       customMinecraftClients: userData.customMinecraftClients.filter(
         (c) => c.id !== clientId,
@@ -256,16 +269,26 @@ export function GamesPage({
 
   const handleDeleteGame = async (game: GameItem) => {
     if (game.platform === 'custom') {
-      await onSaveUserData({
+      await safeSaveUserData({
         ...userData,
         customGames: userData.customGames.filter((g) => g.id !== game.id),
+        favorites: userData.favorites.filter((id) => id !== game.id),
+        collections: userData.collections.map((c) => ({
+          ...c,
+          gameIds: c.gameIds.filter((id) => id !== game.id),
+        })),
       });
       setSelectedGameId(null);
       onRefresh();
     } else if (game.id.startsWith('rbx-place-')) {
-      await onSaveUserData({
+      await safeSaveUserData({
         ...userData,
         robloxPlaces: userData.robloxPlaces.filter((p) => p.id !== game.id),
+        favorites: userData.favorites.filter((id) => id !== game.id),
+        collections: userData.collections.map((c) => ({
+          ...c,
+          gameIds: c.gameIds.filter((id) => id !== game.id),
+        })),
       });
       setSelectedGameId(null);
       onRefresh();
@@ -276,7 +299,7 @@ export function GamesPage({
   };
 
   const setDefaultMinecraft = async (clientId: string) => {
-    await onSaveUserData({
+    await safeSaveUserData({
       ...userData,
       defaultMinecraftClientId: clientId,
     });
@@ -490,7 +513,7 @@ export function GamesPage({
           <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={() =>
-                onSaveUserData({
+                safeSaveUserData({
                   ...userData,
                   autoGameModeOnLaunch: !userData.autoGameModeOnLaunch,
                 })
@@ -547,6 +570,7 @@ export function GamesPage({
               >
                 {selectedGame.heroUrl && (
                   <img
+                    key={selectedGame.id}
                     src={selectedGame.heroUrl}
                     alt={selectedGame.name}
                     className="absolute inset-0 h-full w-full rounded-t-2xl object-cover opacity-45"
@@ -1006,7 +1030,7 @@ export function GamesPage({
               </button>
               <button
                 onClick={async () => {
-                  await onSaveUserData({
+                  await safeSaveUserData({
                     ...userData,
                     steamProfileOverride: steamInput.trim() || undefined,
                   });

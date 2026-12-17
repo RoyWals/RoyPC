@@ -906,7 +906,7 @@
       "website": "https://www.microsoft.com",
       "installType": "winget",
       "wingetId": "Microsoft.DirectX",
-      "detectNames": ["DirectX"],
+      "detectNames": ["DirectX", "DirectX Runtime", "DirectX End-User Runtime"],
       "accentColor": "#10b981",
       "iconText": "DX"
     },
@@ -1048,7 +1048,7 @@
       "publisher": "Microsoft",
       "website": "https://learn.microsoft.com/windows/powertoys/",
       "installType": "winget",
-      "wingetId": "XP89DCGQ3K6VLD",
+      "wingetId": "Microsoft.PowerToys",
       "detectNames": ["PowerToys"],
       "accentColor": "#0284c7",
       "iconText": "PT"

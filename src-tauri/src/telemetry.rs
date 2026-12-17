@@ -73,6 +73,7 @@ pub struct SystemSpecs {
 }
 
 static CACHED_GPU_NAME: OnceCell<(String, Option<f64>)> = OnceCell::new();
+static NVIDIA_SMI_AVAILABLE: OnceCell<bool> = OnceCell::new();
 
 fn detect_gpu_static() -> (String, Option<f64>) {
     CACHED_GPU_NAME
@@ -82,6 +83,7 @@ fn detect_gpu_static() -> (String, Option<f64>) {
                 .output()
             {
                 if out.status.success() {
+                    let _ = NVIDIA_SMI_AVAILABLE.set(true);
                     let line = String::from_utf8_lossy(&out.stdout)
                         .lines()
                         .next()
@@ -104,25 +106,53 @@ fn detect_gpu_static() -> (String, Option<f64>) {
             {
                 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
                 use winreg::RegKey;
-                if let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(
-                    r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002b10318}\0000",
-                    KEY_READ,
-                ) {
-                    if let Ok(desc) = key.get_value::<String, _>("DriverDesc") {
-                        let trimmed = desc.trim().to_string();
-                        if !trimmed.is_empty() {
-                            return (trimmed, None);
+                let base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002b10318}";
+                let mut fallback: Option<String> = None;
+                for idx in ["0000", "0001", "0002", "0003"] {
+                    let sub = format!(r"{base}\{idx}");
+                    if let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(&sub, KEY_READ) {
+                        if let Ok(desc) = key.get_value::<String, _>("DriverDesc") {
+                            let trimmed = desc.trim().to_string();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let lower = trimmed.to_lowercase();
+                            let is_basic_or_igpu = lower.contains("microsoft basic")
+                                || lower.contains("intel")
+                                || lower.contains("vmware")
+                                || lower.contains("virtual")
+                                || lower.contains("qxl");
+                            if !is_basic_or_igpu {
+                                return (trimmed, None);
+                            }
+                            if fallback.is_none() {
+                                fallback = Some(trimmed);
+                            }
                         }
                     }
                 }
+                if let Some(name) = fallback {
+                    return (name, None);
+                }
             }
 
+            let _ = NVIDIA_SMI_AVAILABLE.set(false);
             ("Видеоадаптер Windows".to_string(), None)
         })
         .clone()
 }
 
 fn query_nvidia_live() -> (Option<f32>, Option<f32>, Option<f64>, Option<f64>) {
+    let available = *NVIDIA_SMI_AVAILABLE.get_or_init(|| {
+        silent_command("nvidia-smi")
+            .args(["--query-gpu=name", "--format=csv,noheader"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    });
+    if !available {
+        return (None, None, None, None);
+    }
     if let Ok(out) = silent_command("nvidia-smi")
         .args([
             "--query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total",
@@ -176,14 +206,15 @@ pub fn is_virtual_network_iface(name: &str) -> bool {
 }
 
 pub fn spawn_telemetry_loop(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
+    std::thread::spawn(move || {
         let mut sys = System::new_all();
         let mut disks = Disks::new_with_refreshed_list();
         let mut networks = Networks::new_with_refreshed_list();
         let mut tick_count: u64 = 0;
+        let mut was_sleeping = false;
 
         loop {
-            tokio::time::sleep(Duration::from_millis(1200)).await;
+            std::thread::sleep(Duration::from_millis(1200));
 
             let any_visible = ["main", "overlay", "hud"].iter().any(|label| {
                 app.get_webview_window(label)
@@ -192,7 +223,32 @@ pub fn spawn_telemetry_loop(app: AppHandle) {
             });
 
             if !any_visible {
+                was_sleeping = true;
                 continue;
+            }
+
+            // Keep Mini-HUD reliably HWND_TOPMOST above newly focused borderless games
+            if tick_count.is_multiple_of(2)
+                && app
+                    .get_webview_window("hud")
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false)
+            {
+                let app_main = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if let Some(hud_win) = app_main.get_webview_window("hud") {
+                        if hud_win.is_visible().unwrap_or(false) {
+                            #[cfg(windows)]
+                            crate::settings::apply_topmost_ex_style(&hud_win, true);
+                        }
+                    }
+                });
+            }
+
+            if was_sleeping {
+                was_sleeping = false;
+                sys.refresh_cpu_usage();
+                std::thread::sleep(Duration::from_millis(220));
             }
 
             sys.refresh_cpu_usage();
@@ -311,7 +367,7 @@ pub fn spawn_telemetry_loop(app: AppHandle) {
                             .unwrap_or(std::cmp::Ordering::Equal)
                     })
             });
-            procs.truncate(40);
+            procs.truncate(120);
 
             let (gpu_percent, gpu_temp_c, gpu_vram_used_mb, gpu_vram_total_mb) =
                 query_nvidia_live();
@@ -340,56 +396,72 @@ pub fn spawn_telemetry_loop(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn get_system_specs() -> SystemSpecs {
-    let mut sys = System::new_all();
-    sys.refresh_cpu_all();
-    sys.refresh_memory();
-    let disks = Disks::new_with_refreshed_list();
+pub async fn get_system_specs() -> SystemSpecs {
+    tokio::task::spawn_blocking(move || {
+        let mut sys = System::new_all();
+        sys.refresh_cpu_all();
+        sys.refresh_memory();
+        let disks = Disks::new_with_refreshed_list();
 
-    let cpu_name = sys
-        .cpus()
-        .first()
-        .map(|c| c.brand().trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Процессор".to_string());
+        let cpu_name = sys
+            .cpus()
+            .first()
+            .map(|c| c.brand().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Процессор".to_string());
 
-    let (gpu_name, gpu_vram_gb) = detect_gpu_static();
-    let ram_total_gb = (sys.total_memory() as f64 / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0;
+        let (gpu_name, gpu_vram_gb) = detect_gpu_static();
+        let ram_total_gb = (sys.total_memory() as f64 / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0;
 
-    let disk_items: Vec<DiskItem> = disks
-        .iter()
-        .filter(|d| d.total_space() > 0)
-        .map(|d| {
-            let total = d.total_space() as f64 / 1024.0 / 1024.0 / 1024.0;
-            let free = d.available_space() as f64 / 1024.0 / 1024.0 / 1024.0;
-            let used_pct = if total > 0.0 {
-                ((total - free) / total) * 100.0
-            } else {
-                0.0
-            };
-            DiskItem {
-                name: d.name().to_string_lossy().to_string(),
-                mount_point: d.mount_point().to_string_lossy().to_string(),
-                total_gb: (total * 10.0).round() / 10.0,
-                free_gb: (free * 10.0).round() / 10.0,
-                used_percent: (used_pct * 10.0).round() / 10.0,
-            }
-        })
-        .collect();
+        let disk_items: Vec<DiskItem> = disks
+            .iter()
+            .filter(|d| d.total_space() > 0)
+            .map(|d| {
+                let total = d.total_space() as f64 / 1024.0 / 1024.0 / 1024.0;
+                let free = d.available_space() as f64 / 1024.0 / 1024.0 / 1024.0;
+                let used_pct = if total > 0.0 {
+                    ((total - free) / total) * 100.0
+                } else {
+                    0.0
+                };
+                DiskItem {
+                    name: d.name().to_string_lossy().to_string(),
+                    mount_point: d.mount_point().to_string_lossy().to_string(),
+                    total_gb: (total * 10.0).round() / 10.0,
+                    free_gb: (free * 10.0).round() / 10.0,
+                    used_percent: (used_pct * 10.0).round() / 10.0,
+                }
+            })
+            .collect();
 
-    SystemSpecs {
-        cpu_name,
-        cpu_physical_cores: sys.physical_core_count().unwrap_or(0),
-        cpu_logical_threads: sys.cpus().len(),
-        gpu_name,
-        gpu_vram_gb,
-        ram_total_gb,
-        os_name: System::long_os_version().unwrap_or_else(|| "Windows".to_string()),
-        host_name: System::host_name().unwrap_or_else(|| "Мой ПК".to_string()),
-        disks: disk_items,
-        uptime_seconds: System::uptime(),
-        is_admin: crate::system_tools::check_is_elevated(),
-    }
+        SystemSpecs {
+            cpu_name,
+            cpu_physical_cores: sys.physical_core_count().unwrap_or(0),
+            cpu_logical_threads: sys.cpus().len(),
+            gpu_name,
+            gpu_vram_gb,
+            ram_total_gb,
+            os_name: System::long_os_version().unwrap_or_else(|| "Windows".to_string()),
+            host_name: System::host_name().unwrap_or_else(|| "Мой ПК".to_string()),
+            disks: disk_items,
+            uptime_seconds: System::uptime(),
+            is_admin: crate::system_tools::check_is_elevated(),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| SystemSpecs {
+        cpu_name: "Процессор".to_string(),
+        cpu_physical_cores: 0,
+        cpu_logical_threads: 0,
+        gpu_name: "Видеоадаптер Windows".to_string(),
+        gpu_vram_gb: None,
+        ram_total_gb: 0.0,
+        os_name: "Windows".to_string(),
+        host_name: "Мой ПК".to_string(),
+        disks: Vec::new(),
+        uptime_seconds: 0,
+        is_admin: false,
+    })
 }
 
 #[tauri::command]

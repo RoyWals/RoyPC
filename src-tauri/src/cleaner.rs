@@ -34,6 +34,38 @@ pub struct CleanerResult {
     pub items: Vec<CleanerReportItem>,
 }
 
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn is_cloud_placeholder(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & (0x0040_0000 | 0x0000_1000)) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn is_protected_temp_dir(p: &Path) -> bool {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("RoyPC_Downloads"))
+        .unwrap_or(false)
+}
+
 fn scan_dir_stats(path: &Path, min_age: Option<Duration>) -> (u64, u64) {
     let mut size: u64 = 0;
     let mut count: u64 = 0;
@@ -48,10 +80,16 @@ fn scan_dir_stats(path: &Path, min_age: Option<Duration>) -> (u64, u64) {
         };
         for entry in entries.flatten() {
             let p = entry.path();
-            let Ok(meta) = entry.metadata() else {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
                 continue;
             };
+            if is_reparse_or_symlink(&meta) {
+                continue;
+            }
             if meta.is_dir() {
+                if is_protected_temp_dir(&p) {
+                    continue;
+                }
                 stack.push(p);
             } else {
                 if let Some(age) = min_age {
@@ -85,10 +123,16 @@ fn clean_dir_files(path: &Path, min_age: Option<Duration>) -> (u64, u64, u64) {
         };
         for entry in entries.flatten() {
             let p = entry.path();
-            let Ok(meta) = entry.metadata() else {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
                 continue;
             };
+            if is_reparse_or_symlink(&meta) {
+                continue;
+            }
             if meta.is_dir() {
+                if is_protected_temp_dir(&p) {
+                    continue;
+                }
                 dirs_to_prune.push(p.clone());
                 stack.push(p);
             } else {
@@ -100,7 +144,19 @@ fn clean_dir_files(path: &Path, min_age: Option<Duration>) -> (u64, u64, u64) {
                     }
                 }
                 let len = meta.len();
-                if fs::remove_file(&p).is_ok() {
+                let removed = if fs::remove_file(&p).is_ok() {
+                    true
+                } else {
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        perms.set_readonly(false);
+                        let _ = fs::set_permissions(&p, perms);
+                        fs::remove_file(&p).is_ok()
+                    } else {
+                        false
+                    }
+                };
+                if removed {
                     freed = freed.saturating_add(len);
                     deleted = deleted.saturating_add(1);
                 } else {
@@ -121,15 +177,24 @@ fn env_path(var: &str) -> Option<PathBuf> {
 
 fn build_category_paths(nvidia_age_days: u32) -> Vec<(String, String, String, Vec<PathBuf>, Option<Duration>, bool, bool)> {
     let age_dur = Some(Duration::from_secs(nvidia_age_days as u64 * 86400));
-    let mut temp_paths = Vec::new();
+    let windir = env_path("WINDIR").unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let program_data = env_path("PROGRAMDATA").unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+
+    let mut temp_paths: Vec<PathBuf> = Vec::new();
+    let mut push_unique_temp = |p: PathBuf| {
+        let key = p.to_string_lossy().to_lowercase();
+        if !temp_paths.iter().any(|x| x.to_string_lossy().to_lowercase() == key) {
+            temp_paths.push(p);
+        }
+    };
     if let Some(t) = env_path("TEMP") {
-        temp_paths.push(t);
+        push_unique_temp(t);
     }
-    temp_paths.push(PathBuf::from(r"C:\Windows\Temp"));
+    push_unique_temp(windir.join("Temp"));
 
     let mut nvidia_old_paths = vec![
         PathBuf::from(r"C:\NVIDIA"),
-        PathBuf::from(r"C:\ProgramData\NVIDIA Corporation\Downloader"),
+        program_data.join("NVIDIA Corporation").join("Downloader"),
     ];
     if let Some(local) = env_path("LOCALAPPDATA") {
         nvidia_old_paths.push(local.join("NVIDIA").join("DXCache"));
@@ -147,7 +212,7 @@ fn build_category_paths(nvidia_age_days: u32) -> Vec<(String, String, String, Ve
         app_cache_paths.push(local.join("D3DSCache"));
     }
 
-    let win_update_paths = vec![PathBuf::from(r"C:\Windows\SoftwareDistribution\Download")];
+    let win_update_paths = vec![windir.join("SoftwareDistribution").join("Download")];
 
     vec![
         (
@@ -199,8 +264,31 @@ fn build_category_paths(nvidia_age_days: u32) -> Vec<(String, String, String, Ve
 }
 
 #[cfg(windows)]
+struct StaComGuard(bool);
+
+#[cfg(windows)]
+impl StaComGuard {
+    fn new() -> Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self(hr.is_ok())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StaComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            use windows::Win32::System::Com::CoUninitialize;
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+#[cfg(windows)]
 fn query_recycle_bin() -> (u64, u64) {
     use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+    let _com = StaComGuard::new();
     let mut info = SHQUERYRBINFO {
         cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
         i64Size: 0,
@@ -219,6 +307,7 @@ fn empty_recycle_bin() -> bool {
     use windows::Win32::UI::Shell::{
         SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
     };
+    let _com = StaComGuard::new();
     unsafe {
         SHEmptyRecycleBinW(
             None,
@@ -303,6 +392,7 @@ pub async fn run_cleaner(category_ids: Vec<String>, nvidia_age_days: u32) -> Cle
 
                 let freed = if ok { sz } else { 0 };
                 let deleted = if ok { cnt } else { 0 };
+                let skipped = if ok { 0 } else { cnt };
                 total_freed = total_freed.saturating_add(freed);
                 total_deleted = total_deleted.saturating_add(deleted);
                 items.push(CleanerReportItem {
@@ -310,7 +400,7 @@ pub async fn run_cleaner(category_ids: Vec<String>, nvidia_age_days: u32) -> Cle
                     title,
                     freed_bytes: freed,
                     deleted_files: deleted,
-                    skipped_files: 0,
+                    skipped_files: skipped,
                 });
                 continue;
             }
@@ -386,7 +476,7 @@ fn scan_folder_and_large_files(
         let Ok(meta) = fs::symlink_metadata(&p) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        if is_reparse_or_symlink(&meta) {
             continue;
         }
         if meta.is_dir() {
@@ -403,6 +493,9 @@ fn scan_folder_and_large_files(
             }
             total = total.saturating_add(scan_folder_and_large_files(&p, large_files, depth + 1));
         } else {
+            if is_cloud_placeholder(&meta) {
+                continue;
+            }
             let len = meta.len();
             total = total.saturating_add(len);
             if len >= 100 * 1024 * 1024 {
@@ -448,7 +541,7 @@ pub async fn analyze_disk_usage(root_path: String) -> Result<DiskAnalysisResult,
                 let Ok(meta) = fs::symlink_metadata(&p) else {
                     continue;
                 };
-                if meta.file_type().is_symlink() {
+                if is_reparse_or_symlink(&meta) {
                     continue;
                 }
                 if meta.is_dir() {
@@ -468,7 +561,7 @@ pub async fn analyze_disk_usage(root_path: String) -> Result<DiskAnalysisResult,
                             for sub in sub_entries.flatten() {
                                 let sp = sub.path();
                                 if let Ok(sm) = fs::symlink_metadata(&sp) {
-                                    if sm.is_dir() && !sm.file_type().is_symlink() {
+                                    if sm.is_dir() && !is_reparse_or_symlink(&sm) {
                                         let sub_name = sp
                                             .file_name()
                                             .and_then(|n| n.to_str())
@@ -483,14 +576,51 @@ pub async fn analyze_disk_usage(root_path: String) -> Result<DiskAnalysisResult,
                                             // Expand active user's major folders (AppData, Downloads, Desktop, Videos, Documents)
                                             if let Ok(user_subs) = fs::read_dir(&sp) {
                                                 for us in user_subs.flatten() {
-                                                    if us.path().is_dir() {
-                                                        candidate_dirs.push(us.path());
+                                                    let up = us.path();
+                                                    if let Ok(um) = fs::symlink_metadata(&up) {
+                                                        if um.is_dir() && !is_reparse_or_symlink(&um) {
+                                                            candidate_dirs.push(up);
+                                                        } else if um.is_file()
+                                                            && !is_reparse_or_symlink(&um)
+                                                            && !is_cloud_placeholder(&um)
+                                                            && um.len() >= 100 * 1024 * 1024
+                                                        {
+                                                            let len = um.len();
+                                                            total_scanned = total_scanned.saturating_add(len);
+                                                            large_files.push(DiskUsageEntry {
+                                                                name: up
+                                                                    .file_name()
+                                                                    .and_then(|n| n.to_str())
+                                                                    .unwrap_or("Файл")
+                                                                    .to_string(),
+                                                                path: up.to_string_lossy().to_string(),
+                                                                size_bytes: len,
+                                                                is_dir: false,
+                                                            });
+                                                        }
                                                     }
                                                 }
                                             }
                                         } else {
                                             candidate_dirs.push(sp);
                                         }
+                                    } else if sm.is_file()
+                                        && !is_reparse_or_symlink(&sm)
+                                        && !is_cloud_placeholder(&sm)
+                                        && sm.len() >= 100 * 1024 * 1024
+                                    {
+                                        let len = sm.len();
+                                        total_scanned = total_scanned.saturating_add(len);
+                                        large_files.push(DiskUsageEntry {
+                                            name: sp
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("Файл")
+                                                .to_string(),
+                                            path: sp.to_string_lossy().to_string(),
+                                            size_bytes: len,
+                                            is_dir: false,
+                                        });
                                     }
                                 }
                             }
@@ -499,6 +629,9 @@ pub async fn analyze_disk_usage(root_path: String) -> Result<DiskAnalysisResult,
                         candidate_dirs.push(p);
                     }
                 } else {
+                    if is_cloud_placeholder(&meta) {
+                        continue;
+                    }
                     let len = meta.len();
                     total_scanned = total_scanned.saturating_add(len);
                     if len >= 100 * 1024 * 1024 {
@@ -523,16 +656,13 @@ pub async fn analyze_disk_usage(root_path: String) -> Result<DiskAnalysisResult,
             total_scanned = total_scanned.saturating_add(sz);
             if sz >= 50 * 1024 * 1024 {
                 let display = dir
-                    .to_string_lossy()
-                    .trim_start_matches(&root_path)
-                    .trim_start_matches('\\')
-                    .to_string();
+                    .strip_prefix(&root_path)
+                    .ok()
+                    .map(|rel| rel.to_string_lossy().trim_start_matches('\\').to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| dir.to_string_lossy().to_string());
                 folder_entries.push(DiskUsageEntry {
-                    name: if display.is_empty() {
-                        dir.to_string_lossy().to_string()
-                    } else {
-                        display
-                    },
+                    name: display,
                     path: dir.to_string_lossy().to_string(),
                     size_bytes: sz,
                     is_dir: true,
@@ -561,10 +691,21 @@ pub async fn analyze_disk_usage(root_path: String) -> Result<DiskAnalysisResult,
 pub fn reveal_in_explorer(path: String) -> Result<(), String> {
     let p = PathBuf::from(&path);
     if p.is_file() {
-        std::process::Command::new("explorer")
-            .args(["/select,", &path])
-            .spawn()
-            .map_err(|e| format!("Не удалось открыть проводник: {e}"))?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("explorer")
+                .raw_arg(format!("/select,\"{path}\""))
+                .spawn()
+                .map_err(|e| format!("Не удалось открыть проводник: {e}"))?;
+        }
+        #[cfg(not(windows))]
+        {
+            std::process::Command::new("explorer")
+                .args(["/select,", &path])
+                .spawn()
+                .map_err(|e| format!("Не удалось открыть проводник: {e}"))?;
+        }
     } else {
         std::process::Command::new("explorer")
             .arg(&path)

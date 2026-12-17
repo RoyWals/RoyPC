@@ -38,6 +38,8 @@ pub struct StartupItem {
 pub struct GameModeStatus {
     pub active: bool,
     pub closed_apps: Vec<String>,
+    pub power_switched: bool,
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,8 +59,8 @@ pub struct PingCheckReport {
     pub summary: String,
 }
 
-static GAME_MODE_STATE: Lazy<Mutex<(bool, Option<String>, Vec<String>)>> =
-    Lazy::new(|| Mutex::new((false, None, Vec::new())));
+static GAME_MODE_STATE: Lazy<Mutex<(bool, Option<String>, Vec<String>, bool, String)>> =
+    Lazy::new(|| Mutex::new((false, None, Vec::new(), false, String::new())));
 
 #[cfg(windows)]
 pub fn check_is_elevated() -> bool {
@@ -113,12 +115,14 @@ pub fn restart_as_admin(app: tauri::AppHandle) -> Result<(), String> {
         .chain(std::iter::once(0))
         .collect();
 
+    let args_vec: Vec<u16> = "--elevated-wait\0".encode_utf16().collect();
+
     let hinst = unsafe {
         ShellExecuteW(
             None,
             PCWSTR(verb.as_ptr()),
             PCWSTR(file.as_ptr()),
-            PCWSTR::null(),
+            PCWSTR(args_vec.as_ptr()),
             PCWSTR::null(),
             SW_SHOWNORMAL,
         )
@@ -160,7 +164,7 @@ pub fn get_startup_items() -> Vec<StartupItem> {
         let cmd = val.to_string();
         let enabled = if let Some(ref ak) = approved_key {
             if let Ok(raw) = ak.get_raw_value(&name) {
-                raw.bytes.first().map(|b| *b == 0x02 || *b == 0x06).unwrap_or(true)
+                raw.bytes.first().map(|b| *b % 2 == 0).unwrap_or(true)
             } else {
                 true
             }
@@ -215,10 +219,14 @@ pub fn get_game_mode_state() -> GameModeStatus {
         Some(g) => GameModeStatus {
             active: g.0,
             closed_apps: g.2.clone(),
+            power_switched: g.3,
+            summary: g.4.clone(),
         },
         None => GameModeStatus {
             active: false,
             closed_apps: Vec::new(),
+            power_switched: false,
+            summary: String::new(),
         },
     }
 }
@@ -240,33 +248,74 @@ pub fn set_game_mode(
         .map_err(|_| "Ошибка состояния игрового режима".to_string())?;
 
     if enabled {
-        let prev_scheme = current_power_scheme_guid();
+        let prev_scheme = if gm.0 {
+            gm.1.clone()
+        } else {
+            current_power_scheme_guid()
+        };
         // High performance GUID in Windows
-        let _ = silent_command("powercfg")
+        let power_switched = silent_command("powercfg")
             .args(["/setactive", "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"])
-            .status();
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        let protected = [
+            "system",
+            "csrss.exe",
+            "wininit.exe",
+            "winlogon.exe",
+            "services.exe",
+            "lsass.exe",
+            "svchost.exe",
+            "dwm.exe",
+            "explorer.exe",
+            "smss.exe",
+            "roypc.exe",
+        ];
 
         let mut sys = System::new();
         sys.refresh_processes(ProcessesToUpdate::All, true);
-        let mut closed = Vec::new();
+        let mut closed = if gm.0 { gm.2.clone() } else { Vec::new() };
         for (_pid, proc_info) in sys.processes() {
             let pname = proc_info.name().to_string_lossy().to_lowercase();
-            if apps_to_close
-                .iter()
-                .any(|target| pname == target.to_lowercase())
-            {
+            if protected.contains(&pname.as_str()) {
+                continue;
+            }
+            let pname_base = pname.strip_suffix(".exe").unwrap_or(&pname);
+            if apps_to_close.iter().any(|target| {
+                let t = target.trim().to_lowercase();
+                let t_base = t.strip_suffix(".exe").unwrap_or(&t);
+                !t.is_empty() && (pname == t || pname_base == t_base)
+            }) {
                 if proc_info.kill() && !closed.contains(&pname) {
                     closed.push(pname);
                 }
             }
         }
 
+        let summary = match (power_switched, closed.is_empty()) {
+            (true, false) => format!("Питание: Максимум · Закрыто: {}", closed.join(", ")),
+            (true, true) => "Питание: Максимум (лишних программ не найдено)".to_string(),
+            (false, false) => format!(
+                "Закрыто: {} (схема питания управляется системой)",
+                closed.join(", ")
+            ),
+            (false, true) => {
+                "Игровой режим включён (схема питания управляется системой)".to_string()
+            }
+        };
+
         gm.0 = true;
         gm.1 = prev_scheme;
         gm.2 = closed.clone();
+        gm.3 = power_switched;
+        gm.4 = summary.clone();
         let status = GameModeStatus {
             active: true,
             closed_apps: closed,
+            power_switched,
+            summary,
         };
         let _ = app.emit("game-mode-changed", &status);
         Ok(status)
@@ -276,12 +325,30 @@ pub fn set_game_mode(
         }
         gm.0 = false;
         gm.2.clear();
+        gm.3 = false;
+        gm.4.clear();
         let status = GameModeStatus {
             active: false,
             closed_apps: Vec::new(),
+            power_switched: false,
+            summary: "Обычный режим питания восстановлен.".to_string(),
         };
         let _ = app.emit("game-mode-changed", &status);
         Ok(status)
+    }
+}
+
+pub fn restore_game_mode_on_exit() {
+    if let Ok(mut gm) = GAME_MODE_STATE.lock() {
+        if gm.0 {
+            if let Some(prev) = gm.1.take() {
+                let _ = silent_command("powercfg").args(["/setactive", &prev]).status();
+            }
+            gm.0 = false;
+            gm.2.clear();
+            gm.3 = false;
+            gm.4.clear();
+        }
     }
 }
 
@@ -298,15 +365,28 @@ pub async fn run_ping_check() -> PingCheckReport {
     let mut handles = Vec::new();
     for (label, region, host) in targets_def {
         handles.push(tokio::spawn(async move {
-            let start = Instant::now();
-            let res = tokio::time::timeout(
-                Duration::from_secs(3),
-                tokio::net::TcpStream::connect(host),
+            let resolved = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::net::lookup_host(host),
             )
-            .await;
-            let (reachable, latency_ms) = match res {
-                Ok(Ok(_)) => (true, Some(start.elapsed().as_millis() as u64)),
-                _ => (false, None),
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .and_then(|mut it| it.next());
+
+            let (reachable, latency_ms) = if let Some(addr) = resolved {
+                let start = Instant::now();
+                let res = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    tokio::net::TcpStream::connect(addr),
+                )
+                .await;
+                match res {
+                    Ok(Ok(_)) => (true, Some(start.elapsed().as_millis() as u64)),
+                    _ => (false, None),
+                }
+            } else {
+                (false, None)
             };
             PingTargetResult {
                 label: label.to_string(),
@@ -406,7 +486,9 @@ pub fn save_gaming_notes(notes: Vec<GamingNote>) -> Result<Vec<GamingNote>, Stri
         std::fs::create_dir_all(parent).map_err(|e| format!("Ошибка создания папки: {e}"))?;
     }
     let json = serde_json::to_string_pretty(&notes).map_err(|e| format!("Ошибка: {e}"))?;
-    std::fs::write(&path, json).map_err(|e| format!("Не удалось сохранить заметки: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &json).map_err(|e| format!("Не удалось сохранить заметки: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("Не удалось обновить заметки: {e}"))?;
     Ok(notes)
 }
 
@@ -425,23 +507,34 @@ pub fn toggle_foreground_borderless(app: AppHandle) -> Result<String, String> {
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, SetWindowLongW,
-        SetWindowPos, GWL_EXSTYLE, GWL_STYLE, HWND_TOP, SWP_FRAMECHANGED, SWP_SHOWWINDOW,
-        WS_CAPTION, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-        WS_SYSMENU, WS_THICKFRAME,
+        GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsIconic, IsWindow,
+        SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOP,
+        SWP_FRAMECHANGED, SWP_SHOWWINDOW, SW_SHOWMAXIMIZED, WS_CAPTION, WS_EX_DLGMODALFRAME,
+        WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
+        WS_THICKFRAME,
     };
 
     let fg: HWND = unsafe { GetForegroundWindow() };
     if fg.0.is_null() {
         return Err("Активное окно игры не найдено.".to_string());
     }
+    if unsafe { IsIconic(fg).as_bool() } {
+        return Err("Свёрнутое окно нельзя перевести в режим без рамок.".to_string());
+    }
 
     // Do not modify RoyPC's own windows
+    let hotkey_hint = app
+        .try_state::<SettingsState>()
+        .and_then(|s| s.0.lock().ok().map(|g| g.hotkey_borderless.clone()))
+        .unwrap_or_else(|| "Ctrl+Alt+F".to_string())
+        .replace("CommandOrControl", "Ctrl");
     for label in ["main", "overlay", "hud"] {
         if let Some(w) = app.get_webview_window(label) {
             if let Ok(hwnd) = w.hwnd() {
                 if hwnd.0 == fg.0 {
-                    return Err("Сначала переключитесь на окно игры, затем нажмите Ctrl+Alt+F.".to_string());
+                    return Err(format!(
+                        "Сначала переключитесь на окно игры, затем нажмите {hotkey_hint}."
+                    ));
                 }
             }
         }
@@ -452,15 +545,23 @@ pub fn toggle_foreground_borderless(app: AppHandle) -> Result<String, String> {
     let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
     if matches!(
         class_name.as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "#32770"
     ) {
-        return Err("Нельзя перевести рабочий стол в режим без рамок.".to_string());
+        return Err("Нельзя перевести системное окно в режим без рамок.".to_string());
     }
 
     let key = fg.0 as isize;
     let mut map = BORDERLESS_SAVED
         .lock()
         .map_err(|_| "Ошибка состояния окна".to_string())?;
+
+    // Prune closed windows so recycled HWNDs never collide with stale entries
+    map.retain(|&hwnd_val, _| unsafe { IsWindow(HWND(hwnd_val as *mut _)).as_bool() });
 
     if let Some((orig_style, orig_ex, orig_rect)) = map.remove(&key) {
         unsafe {
@@ -475,6 +576,14 @@ pub fn toggle_foreground_borderless(app: AppHandle) -> Result<String, String> {
                 orig_rect.bottom - orig_rect.top,
                 SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             );
+            if (orig_style & (WS_MAXIMIZE.0 as i32)) != 0 {
+                let _ = ShowWindow(fg, SW_SHOWMAXIMIZED);
+            }
+        }
+        if let Some(hud) = app.get_webview_window("hud") {
+            if hud.is_visible().unwrap_or(false) {
+                crate::settings::apply_topmost_ex_style(&hud, true);
+            }
         }
         let msg = "Обычный режим окна восстановлен.".to_string();
         let _ = app.emit("borderless-toggled", &msg);
@@ -498,9 +607,12 @@ pub fn toggle_foreground_borderless(app: AppHandle) -> Result<String, String> {
     }
     let rc = mi.rcMonitor;
 
-    let strip_style =
-        (WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_SYSMENU.0)
-            as i32;
+    let strip_style = (WS_CAPTION.0
+        | WS_THICKFRAME.0
+        | WS_MINIMIZEBOX.0
+        | WS_MAXIMIZEBOX.0
+        | WS_SYSMENU.0
+        | WS_MAXIMIZE.0) as i32;
     let strip_ex = (WS_EX_DLGMODALFRAME.0 | WS_EX_WINDOWEDGE.0) as i32;
 
     map.insert(key, (orig_style, orig_ex, orig_rect));
@@ -516,6 +628,12 @@ pub fn toggle_foreground_borderless(app: AppHandle) -> Result<String, String> {
             rc.bottom - rc.top,
             SWP_FRAMECHANGED | SWP_SHOWWINDOW,
         );
+    }
+
+    if let Some(hud) = app.get_webview_window("hud") {
+        if hud.is_visible().unwrap_or(false) {
+            crate::settings::apply_topmost_ex_style(&hud, true);
+        }
     }
 
     let msg = "Окно переведено в полный экран без рамок!".to_string();
@@ -540,11 +658,14 @@ pub struct ShutdownTimerState {
     pub low_speed_seconds: u64,
     pub threshold_kbps: u64,
     pub current_down_kbps: f64,
+    pub shutting_down: bool,
 }
 
 static SHUTDOWN_STATE: Lazy<Mutex<ShutdownTimerState>> =
     Lazy::new(|| Mutex::new(ShutdownTimerState::default()));
 static SHUTDOWN_TASK_GEN: Lazy<Mutex<u64>> = Lazy::new(|| Mutex::new(0));
+static SHUTDOWN_DISPATCHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[tauri::command]
 pub fn get_shutdown_timer() -> ShutdownTimerState {
@@ -559,7 +680,9 @@ pub fn cancel_shutdown_timer(app: AppHandle) -> ShutdownTimerState {
     if let Ok(mut gen) = SHUTDOWN_TASK_GEN.lock() {
         *gen = gen.wrapping_add(1);
     }
-    let _ = silent_command("shutdown").arg("/a").output();
+    if SHUTDOWN_DISPATCHED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let _ = silent_command("shutdown").arg("/a").output();
+    }
     let reset = ShutdownTimerState {
         active: false,
         mode: "none".to_string(),
@@ -574,7 +697,10 @@ pub fn cancel_shutdown_timer(app: AppHandle) -> ShutdownTimerState {
 
 #[tauri::command]
 pub fn start_shutdown_countdown(app: AppHandle, minutes: u32) -> ShutdownTimerState {
-    let secs = (minutes.max(1) as u64) * 60;
+    if SHUTDOWN_DISPATCHED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let _ = silent_command("shutdown").arg("/a").output();
+    }
+    let secs = (minutes.clamp(1, 1440) as u64) * 60;
     let gen_id = if let Ok(mut gen) = SHUTDOWN_TASK_GEN.lock() {
         *gen = gen.wrapping_add(1);
         *gen
@@ -589,19 +715,23 @@ pub fn start_shutdown_countdown(app: AppHandle, minutes: u32) -> ShutdownTimerSt
         low_speed_seconds: 0,
         threshold_kbps: 0,
         current_down_kbps: 0.0,
+        shutting_down: false,
     };
     if let Ok(mut st) = SHUTDOWN_STATE.lock() {
         *st = init.clone();
     }
     let _ = app.emit("shutdown-timer-tick", &init);
 
-    tauri::async_runtime::spawn(async move {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    std::thread::spawn(move || {
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            std::thread::sleep(Duration::from_secs(1));
             let current_gen = SHUTDOWN_TASK_GEN.lock().map(|g| *g).unwrap_or(0);
             if current_gen != gen_id {
                 break;
             }
+            let now = Instant::now();
+            let left = (deadline.saturating_duration_since(now).as_millis() as u64).div_ceil(1000);
             let mut should_shutdown = false;
             let snapshot = {
                 let Ok(mut st) = SHUTDOWN_STATE.lock() else {
@@ -610,18 +740,68 @@ pub fn start_shutdown_countdown(app: AppHandle, minutes: u32) -> ShutdownTimerSt
                 if !st.active || st.mode != "countdown" {
                     break;
                 }
-                if st.remaining_seconds > 1 {
-                    st.remaining_seconds -= 1;
+                if left > 0 {
+                    st.remaining_seconds = left;
                 } else {
-                    st.remaining_seconds = 0;
-                    st.active = false;
+                    st.remaining_seconds = 15;
+                    st.shutting_down = true;
                     should_shutdown = true;
                 }
                 st.clone()
             };
             let _ = app.emit("shutdown-timer-tick", &snapshot);
             if should_shutdown {
-                let _ = silent_command("shutdown").args(["/s", "/t", "15"]).status();
+                let ok = silent_command("shutdown")
+                    .args(["/s", "/t", "15"])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !ok {
+                    if let Ok(mut st) = SHUTDOWN_STATE.lock() {
+                        st.active = false;
+                        st.shutting_down = false;
+                        st.remaining_seconds = 0;
+                        let snap = st.clone();
+                        drop(st);
+                        let _ = app.emit("shutdown-timer-tick", &snap);
+                    }
+                    break;
+                }
+                SHUTDOWN_DISPATCHED.store(true, std::sync::atomic::Ordering::SeqCst);
+                let grace_deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let cur_gen = SHUTDOWN_TASK_GEN.lock().map(|g| *g).unwrap_or(0);
+                    if cur_gen != gen_id {
+                        break;
+                    }
+                    let grace_left = (grace_deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as u64)
+                        .div_ceil(1000);
+                    let mut done = false;
+                    let grace_snap = {
+                        let Ok(mut st) = SHUTDOWN_STATE.lock() else {
+                            break;
+                        };
+                        if !st.active || !st.shutting_down {
+                            break;
+                        }
+                        if grace_left > 0 {
+                            st.remaining_seconds = grace_left;
+                        } else {
+                            st.remaining_seconds = 0;
+                            st.active = false;
+                            st.shutting_down = false;
+                            done = true;
+                        }
+                        st.clone()
+                    };
+                    let _ = app.emit("shutdown-timer-tick", &grace_snap);
+                    if done {
+                        break;
+                    }
+                }
                 break;
             }
         }
@@ -635,6 +815,9 @@ pub fn start_shutdown_on_download_done(
     app: AppHandle,
     threshold_kbps: Option<u64>,
 ) -> ShutdownTimerState {
+    if SHUTDOWN_DISPATCHED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let _ = silent_command("shutdown").arg("/a").output();
+    }
     let thresh = threshold_kbps.unwrap_or(200).max(50);
     let gen_id = if let Ok(mut gen) = SHUTDOWN_TASK_GEN.lock() {
         *gen = gen.wrapping_add(1);
@@ -650,16 +833,17 @@ pub fn start_shutdown_on_download_done(
         low_speed_seconds: 0,
         threshold_kbps: thresh,
         current_down_kbps: 0.0,
+        shutting_down: false,
     };
     if let Ok(mut st) = SHUTDOWN_STATE.lock() {
         *st = init.clone();
     }
     let _ = app.emit("shutdown-timer-tick", &init);
 
-    tauri::async_runtime::spawn(async move {
+    std::thread::spawn(move || {
         let mut networks = Networks::new_with_refreshed_list();
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            std::thread::sleep(Duration::from_secs(1));
             let current_gen = SHUTDOWN_TASK_GEN.lock().map(|g| *g).unwrap_or(0);
             if current_gen != gen_id {
                 break;
@@ -696,14 +880,65 @@ pub fn start_shutdown_on_download_done(
                 }
                 st.remaining_seconds = 180u64.saturating_sub(st.low_speed_seconds);
                 if st.low_speed_seconds >= 180 {
-                    st.active = false;
+                    st.remaining_seconds = 30;
+                    st.shutting_down = true;
                     should_shutdown = true;
                 }
                 st.clone()
             };
             let _ = app.emit("shutdown-timer-tick", &snapshot);
             if should_shutdown {
-                let _ = silent_command("shutdown").args(["/s", "/t", "30"]).status();
+                let ok = silent_command("shutdown")
+                    .args(["/s", "/t", "30"])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !ok {
+                    if let Ok(mut st) = SHUTDOWN_STATE.lock() {
+                        st.active = false;
+                        st.shutting_down = false;
+                        st.remaining_seconds = 0;
+                        let snap = st.clone();
+                        drop(st);
+                        let _ = app.emit("shutdown-timer-tick", &snap);
+                    }
+                    break;
+                }
+                SHUTDOWN_DISPATCHED.store(true, std::sync::atomic::Ordering::SeqCst);
+                let grace_deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let cur_gen = SHUTDOWN_TASK_GEN.lock().map(|g| *g).unwrap_or(0);
+                    if cur_gen != gen_id {
+                        break;
+                    }
+                    let grace_left = (grace_deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as u64)
+                        .div_ceil(1000);
+                    let mut done = false;
+                    let grace_snap = {
+                        let Ok(mut st) = SHUTDOWN_STATE.lock() else {
+                            break;
+                        };
+                        if !st.active || !st.shutting_down {
+                            break;
+                        }
+                        if grace_left > 0 {
+                            st.remaining_seconds = grace_left;
+                        } else {
+                            st.remaining_seconds = 0;
+                            st.active = false;
+                            st.shutting_down = false;
+                            done = true;
+                        }
+                        st.clone()
+                    };
+                    let _ = app.emit("shutdown-timer-tick", &grace_snap);
+                    if done {
+                        break;
+                    }
+                }
                 break;
             }
         }

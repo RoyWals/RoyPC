@@ -13,10 +13,12 @@ export function IntroSplash({ soundEnabled, onFinish }: IntroSplashProps) {
   const finishOnce = useCallback(() => {
     if (finishedRef.current) return;
     finishedRef.current = true;
+    soundEngine.stopAll();
     onFinish();
   }, [onFinish]);
 
   useEffect(() => {
+    soundEngine.stopAll();
     soundEngine.setEnabled(soundEnabled);
     if (soundEnabled) {
       soundEngine.unlock();
@@ -28,7 +30,10 @@ export function IntroSplash({ soundEnabled, onFinish }: IntroSplashProps) {
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      soundEngine.stopAll();
+    };
   }, [soundEnabled, finishOnce]);
 
   return (

@@ -6,6 +6,7 @@
 class IntroSoundEngine {
   private ctx: AudioContext | null = null;
   private enabled = true;
+  private activeNodes: AudioScheduledSourceNode[] = [];
 
   private ensureContext(): AudioContext | null {
     if (!this.enabled || typeof window === 'undefined') return null;
@@ -32,6 +33,25 @@ class IntroSoundEngine {
 
   public unlock(): void {
     this.ensureContext();
+  }
+
+  public stopAll(): void {
+    for (const node of this.activeNodes) {
+      try {
+        node.stop();
+        node.disconnect();
+      } catch {
+        // already stopped
+      }
+    }
+    this.activeNodes = [];
+  }
+
+  private trackNode(node: AudioScheduledSourceNode): void {
+    this.activeNodes.push(node);
+    node.onended = () => {
+      this.activeNodes = this.activeNodes.filter((n) => n !== node);
+    };
   }
 
   public playReveal(): void {
@@ -61,6 +81,7 @@ class IntroSoundEngine {
       osc.connect(filter);
       filter.connect(gain);
       gain.connect(ctx.destination);
+      this.trackNode(osc);
       osc.start(now);
       osc.stop(now + 1.9);
     });
@@ -82,6 +103,7 @@ class IntroSoundEngine {
     clickGain.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
     clickOsc.connect(clickGain);
     clickGain.connect(ctx.destination);
+    this.trackNode(clickOsc);
     clickOsc.start(now);
     clickOsc.stop(now + 0.36);
 
@@ -108,6 +130,7 @@ class IntroSoundEngine {
     noise.connect(filter);
     filter.connect(gain);
     gain.connect(ctx.destination);
+    this.trackNode(noise);
     noise.start(now);
     noise.stop(now + 0.66);
   }

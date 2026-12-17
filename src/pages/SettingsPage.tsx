@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Download,
@@ -16,6 +16,7 @@ import {
   AppUpdateInfo,
   formatHotkeyDisplay,
 } from '../lib/api';
+import { StabilityChartCard } from '../components/StabilityChartCard';
 
 interface SettingsPageProps {
   appVersion: string;
@@ -82,6 +83,36 @@ export function SettingsPage({
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [draftOpacity, setDraftOpacity] = useState(settings.hudOpacity);
+  const [draftGpuTemp, setDraftGpuTemp] = useState(settings.alertGpuTempC);
+  const [draftDiskGb, setDraftDiskGb] = useState(settings.alertLowDiskGb);
+  const sliderTimerRef = useRef<number | null>(null);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const pendingPatchRef = useRef<Partial<AppSettings>>({});
+  const savingHotkeyRef = useRef(false);
+
+  useEffect(() => {
+    setDraftOpacity(settings.hudOpacity);
+    setDraftGpuTemp(settings.alertGpuTempC);
+    setDraftDiskGb(settings.alertLowDiskGb);
+  }, [settings.hudOpacity, settings.alertGpuTempC, settings.alertLowDiskGb]);
+
+  useEffect(() => {
+    return () => {
+      if (sliderTimerRef.current) window.clearTimeout(sliderTimerRef.current);
+    };
+  }, []);
+
+  const scheduleSliderSave = (patch: Partial<AppSettings>) => {
+    pendingPatchRef.current = { ...pendingPatchRef.current, ...patch };
+    if (sliderTimerRef.current) window.clearTimeout(sliderTimerRef.current);
+    sliderTimerRef.current = window.setTimeout(() => {
+      const merged = pendingPatchRef.current;
+      pendingPatchRef.current = {};
+      onSaveSettings({ ...settingsRef.current, ...merged }).catch(() => {});
+    }, 240);
+  };
 
   useEffect(() => {
     api.isElevated().then(setIsAdmin).catch(() => {});
@@ -89,6 +120,48 @@ export function SettingsPage({
 
   useEffect(() => {
     if (!recordingField) return;
+
+    api.setHotkeysPaused(true).catch(() => {});
+
+    const mapCodeToKey = (e: KeyboardEvent): string | null => {
+      const c = e.code;
+      if (c.startsWith('Key')) return c.slice(3);
+      if (c.startsWith('Digit')) return c.slice(5);
+      if (/^F([1-9]|1[0-2])$/.test(c)) return c;
+      if (c.startsWith('Numpad') && /^Numpad\d$/.test(c)) return c;
+      const codeMap: Record<string, string> = {
+        Space: 'Space',
+        Backquote: '`',
+        Minus: '-',
+        Equal: '=',
+        BracketLeft: '[',
+        BracketRight: ']',
+        Backslash: '\\',
+        Semicolon: ';',
+        Quote: "'",
+        Comma: ',',
+        Period: '.',
+        Slash: '/',
+        Tab: 'Tab',
+        Enter: 'Enter',
+        Backspace: 'Backspace',
+        Insert: 'Insert',
+        Delete: 'Delete',
+        Home: 'Home',
+        End: 'End',
+        PageUp: 'PageUp',
+        PageDown: 'PageDown',
+        ArrowUp: 'Up',
+        ArrowDown: 'Down',
+        ArrowLeft: 'Left',
+        ArrowRight: 'Right',
+      };
+      if (codeMap[c]) return codeMap[c];
+      if (e.key.length === 1 && /^[a-z0-9`\-=[\]\\;',./]$/i.test(e.key)) {
+        return e.key.toUpperCase();
+      }
+      return null;
+    };
 
     const onKeyDown = async (e: KeyboardEvent) => {
       e.preventDefault();
@@ -112,28 +185,34 @@ export function SettingsPage({
         return;
       }
 
-      let keyName = e.key.toUpperCase();
-      if (e.code.startsWith('Key')) {
-        keyName = e.code.replace('Key', '');
-      } else if (e.code.startsWith('Digit')) {
-        keyName = e.code.replace('Digit', '');
-      } else if (e.key === ' ') {
-        keyName = 'Space';
+      const keyName = mapCodeToKey(e);
+      if (!keyName) {
+        setHotkeyError('Эта клавиша не поддерживается — выберите букву, цифру или F1–F12.');
+        return;
       }
 
       const combo = [...mods, keyName].join('+');
+      savingHotkeyRef.current = true;
       setRecordingField(null);
       setHotkeyError(null);
       try {
-        await onSaveSettings({ ...settings, [recordingField]: combo });
+        await onSaveSettings({ ...settingsRef.current, [recordingField]: combo });
       } catch (err) {
         setHotkeyError(String(err));
+        api.setHotkeysPaused(false).catch(() => {});
+      } finally {
+        savingHotkeyRef.current = false;
       }
     };
 
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [recordingField, settings, onSaveSettings]);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      if (!savingHotkeyRef.current) {
+        api.setHotkeysPaused(false).catch(() => {});
+      }
+    };
+  }, [recordingField, onSaveSettings]);
 
   const handleCheck = async () => {
     setCheckingUpdate(true);
@@ -283,19 +362,18 @@ export function SettingsPage({
 
             <div className="flex items-center justify-between gap-4">
               <span className="text-zinc-300">
-                Прозрачность ({settings.hudOpacity}%)
+                Прозрачность ({draftOpacity}%)
               </span>
               <input
                 type="range"
                 min={35}
                 max={100}
-                value={settings.hudOpacity}
-                onChange={(e) =>
-                  onSaveSettings({
-                    ...settings,
-                    hudOpacity: Number(e.target.value),
-                  })
-                }
+                value={draftOpacity}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  setDraftOpacity(val);
+                  scheduleSliderSave({ hudOpacity: val });
+                }}
                 className="roy-slider w-36"
               />
             </div>
@@ -397,43 +475,44 @@ export function SettingsPage({
         <div className="grid grid-cols-1 gap-4 text-xs sm:grid-cols-2">
           <div className="flex items-center justify-between gap-3 rounded-xl border border-white/6 bg-black/25 px-3.5 py-2.5">
             <span className="text-zinc-300">
-              Перегрев GPU ({settings.alertGpuTempC}°C)
+              Перегрев GPU ({draftGpuTemp}°C)
             </span>
             <input
               type="range"
               min={70}
               max={95}
-              value={settings.alertGpuTempC}
-              onChange={(e) =>
-                onSaveSettings({
-                  ...settings,
-                  alertGpuTempC: Number(e.target.value),
-                })
-              }
+              value={draftGpuTemp}
+              onChange={(e) => {
+                const val = Number(e.target.value);
+                setDraftGpuTemp(val);
+                scheduleSliderSave({ alertGpuTempC: val });
+              }}
               className="roy-slider w-32"
             />
           </div>
 
           <div className="flex items-center justify-between gap-3 rounded-xl border border-white/6 bg-black/25 px-3.5 py-2.5">
             <span className="text-zinc-300">
-              Мало места на C: ({settings.alertLowDiskGb} ГБ)
+              Мало места на C: ({draftDiskGb} ГБ)
             </span>
             <input
               type="range"
               min={5}
               max={50}
-              value={settings.alertLowDiskGb}
-              onChange={(e) =>
-                onSaveSettings({
-                  ...settings,
-                  alertLowDiskGb: Number(e.target.value),
-                })
-              }
+              value={draftDiskGb}
+              onChange={(e) => {
+                const val = Number(e.target.value);
+                setDraftDiskGb(val);
+                scheduleSliderSave({ alertLowDiskGb: val });
+              }}
               className="roy-slider w-32"
             />
           </div>
         </div>
       </div>
+
+      {/* Stability & Bugfix History Chart */}
+      <StabilityChartCard />
 
       {/* Updates & Admin */}
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-violet-500/25 bg-[#100E19] p-5">

@@ -47,10 +47,16 @@ export function ToolsPage({ settings, onSaveSettings }: ToolsPageProps) {
   const [appsInput, setAppsInput] = useState(
     settings.gameModeAppsToClose.join(', '),
   );
+  const [appsSaved, setAppsSaved] = useState(false);
+  const [togglingGm, setTogglingGm] = useState(false);
   const [shutdownTimer, setShutdownTimer] = useState<ShutdownTimerState | null>(
     null,
   );
   const [customMinutes, setCustomMinutes] = useState('45');
+
+  useEffect(() => {
+    setAppsInput(settings.gameModeAppsToClose.join(', '));
+  }, [settings.gameModeAppsToClose]);
 
   useEffect(() => {
     api.getGameModeState().then(setGameMode).catch(() => {});
@@ -65,8 +71,14 @@ export function ToolsPage({ settings, onSaveSettings }: ToolsPageProps) {
   }, []);
 
   const toggleGameMode = async () => {
-    const next = await api.setGameMode(!gameMode.active);
-    setGameMode(next);
+    if (togglingGm) return;
+    setTogglingGm(true);
+    try {
+      const next = await api.setGameMode(!gameMode.active);
+      setGameMode(next);
+    } finally {
+      setTogglingGm(false);
+    }
   };
 
   const saveCloseList = async () => {
@@ -75,6 +87,8 @@ export function ToolsPage({ settings, onSaveSettings }: ToolsPageProps) {
       .map((s) => s.trim())
       .filter(Boolean);
     await onSaveSettings({ ...settings, gameModeAppsToClose: list });
+    setAppsSaved(true);
+    window.setTimeout(() => setAppsSaved(false), 1800);
   };
 
   const handleStartupToggle = async (item: StartupItem) => {
@@ -144,7 +158,8 @@ export function ToolsPage({ settings, onSaveSettings }: ToolsPageProps) {
 
               <button
                 onClick={toggleGameMode}
-                className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
+                disabled={togglingGm}
+                className={`rounded-xl px-4 py-2 text-xs font-semibold transition disabled:opacity-60 ${
                   gameMode.active
                     ? 'bg-rose-600 text-white hover:bg-rose-500'
                     : 'bg-violet-600 text-white hover:bg-violet-500'
@@ -169,7 +184,7 @@ export function ToolsPage({ settings, onSaveSettings }: ToolsPageProps) {
                   onClick={saveCloseList}
                   className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-white/10"
                 >
-                  Сохранить
+                  {appsSaved ? 'Сохранено ✓' : 'Сохранить'}
                 </button>
               </div>
             </div>
@@ -177,10 +192,10 @@ export function ToolsPage({ settings, onSaveSettings }: ToolsPageProps) {
 
           {gameMode.active && (
             <div className="mt-3 rounded-xl border border-rose-500/25 bg-rose-950/20 px-3 py-2 text-xs text-rose-200">
-              Игровой режим активен.{' '}
-              {gameMode.closedApps.length > 0
-                ? `Закрыты: ${gameMode.closedApps.join(', ')}`
-                : 'Питание переключено на максимум.'}
+              {gameMode.summary ||
+                (gameMode.closedApps.length > 0
+                  ? `Питание: Максимум · Закрыты: ${gameMode.closedApps.join(', ')}`
+                  : 'Питание переключено на максимум.')}
             </div>
           )}
         </div>
@@ -287,21 +302,39 @@ export function ToolsPage({ settings, onSaveSettings }: ToolsPageProps) {
           </div>
 
           {shutdownTimer?.active ? (
-            <div className="mt-4 rounded-xl border border-amber-500/35 bg-amber-950/25 p-3.5">
+            <div
+              className={`mt-4 rounded-xl border p-3.5 ${
+                shutdownTimer.shuttingDown
+                  ? 'border-rose-500/50 bg-rose-950/40'
+                  : 'border-amber-500/35 bg-amber-950/25'
+              }`}
+            >
               <div className="flex items-center justify-between gap-2">
                 <div>
-                  <div className="text-xs font-bold text-amber-200">
-                    {shutdownTimer.mode === 'countdown'
-                      ? `Выключение через ${formatCountdown(shutdownTimer.remainingSeconds)}`
-                      : 'Ждём окончания загрузки'}
+                  <div
+                    className={`text-xs font-bold ${
+                      shutdownTimer.shuttingDown ? 'text-rose-200' : 'text-amber-200'
+                    }`}
+                  >
+                    {shutdownTimer.shuttingDown
+                      ? `ПК выключится через ${shutdownTimer.remainingSeconds} сек!`
+                      : shutdownTimer.mode === 'countdown'
+                        ? `Выключение через ${formatCountdown(shutdownTimer.remainingSeconds)}`
+                        : 'Ждём окончания загрузки'}
                   </div>
-                  {shutdownTimer.mode === 'download_finish' && (
-                    <div className="mt-0.5 text-[11px] text-zinc-300">
-                      Скорость сейчас: {Math.round(shutdownTimer.currentDownKbps)} КБ/с
-                      {shutdownTimer.lowSpeedSeconds > 0
-                        ? ` · простой ${shutdownTimer.lowSpeedSeconds}/180 сек`
-                        : ' · идёт скачивание'}
+                  {shutdownTimer.shuttingDown ? (
+                    <div className="mt-0.5 text-[11px] text-rose-200/80">
+                      Нажмите «Отменить», чтобы прервать выключение.
                     </div>
+                  ) : (
+                    shutdownTimer.mode === 'download_finish' && (
+                      <div className="mt-0.5 text-[11px] text-zinc-300">
+                        Скорость сейчас: {Math.round(shutdownTimer.currentDownKbps)} КБ/с
+                        {shutdownTimer.lowSpeedSeconds > 0
+                          ? ` · загрузка не активна: выключение через ${180 - shutdownTimer.lowSpeedSeconds} сек`
+                          : ' · идёт скачивание'}
+                      </div>
+                    )
                   )}
                 </div>
                 <button
@@ -340,7 +373,9 @@ export function ToolsPage({ settings, onSaveSettings }: ToolsPageProps) {
                   <button
                     onClick={() =>
                       api.startShutdownCountdown(
-                        Math.max(1, Number(customMinutes) || 30),
+                        Math.round(
+                          Math.min(1440, Math.max(1, Number(customMinutes) || 30)),
+                        ),
                       )
                     }
                     className="rounded-xl border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-white/10"

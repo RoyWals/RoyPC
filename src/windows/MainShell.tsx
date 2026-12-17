@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   Download,
+  Flame,
   Gamepad2,
   LayoutGrid,
   Minus,
@@ -76,6 +77,11 @@ export function MainShell() {
   >({});
   const [appQueue, setAppQueue] = useState<AppQueueJob[]>([]);
   const [activeJob, setActiveJob] = useState<AppQueueJob | null>(null);
+  const needsAppRescanRef = useRef(false);
+  const [gameModeToast, setGameModeToast] = useState<{
+    active: boolean;
+    text: string;
+  } | null>(null);
 
   // Lifted Game Library state
   const [library, setLibrary] = useState<GameLibraryResponse | null>(null);
@@ -151,37 +157,99 @@ export function MainShell() {
     const unlistenProg = api.onAppProgress((prog) => {
       setProgressMap((prev) => ({ ...prev, [prog.appId]: prog }));
       if (prog.stage === 'done') {
-        setTimeout(() => {
-          api.scanInstalledAndUpdates().then((list) => {
-            const map: Record<string, AppStatusInfo> = {};
-            for (const s of list) map[s.id] = s;
-            setAppStatuses(map);
-          });
-        }, 700);
+        needsAppRescanRef.current = true;
       }
     });
+    const unlistenGm = api.onGameModeChanged((gm) => {
+      const text =
+        gm.summary ||
+        (gm.active
+          ? 'Игровой режим включён.'
+          : 'Обычный режим питания восстановлен.');
+      setGameModeToast({ active: gm.active, text });
+    });
+    const unlistenPlaytime = api.onPlaytimeUpdated((secsMap) => {
+      setLibrary((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          userData: {
+            ...prev.userData,
+            localPlaytimeSeconds: secsMap,
+          },
+          games: prev.games.map((g) => {
+            if (g.platform === 'steam' && g.playtimeHours != null) return g;
+            const secs = secsMap[g.id];
+            if (secs != null && secs >= 180) {
+              return {
+                ...g,
+                playtimeHours: Math.max(0.1, Math.round((secs / 3600) * 10) / 10),
+              };
+            }
+            return g;
+          }),
+        };
+      });
+    });
 
-    const gpuOverheat =
-    (settings?.healthAlertsEnabled ?? true) &&
-    !dismissedGpuAlert &&
-    telemetry?.gpuTempC != null &&
-    telemetry.gpuTempC >= (settings?.alertGpuTempC ?? 85);
+    const updateTimer = window.setInterval(() => {
+      checkUpdates();
+    }, 30 * 60 * 1000);
 
-  const systemDisk = telemetry?.disks.find((d) =>
-    d.mountPoint.toUpperCase().startsWith('C:'),
-  );
-  const lowDiskSpace =
-    (settings?.healthAlertsEnabled ?? true) &&
-    !dismissedDiskAlert &&
-    systemDisk != null &&
-    systemDisk.freeGb <= (settings?.alertLowDiskGb ?? 15);
-
-  return () => {
+    return () => {
+      window.clearInterval(updateTimer);
       unlistenTel.then((u) => u());
       unlistenUpd.then((u) => u());
       unlistenProg.then((u) => u());
+      unlistenGm.then((u) => u());
+      unlistenPlaytime.then((u) => u());
     };
   }, [checkUpdates, refreshApps, refreshLibrary]);
+
+  useEffect(() => {
+    if (!gameModeToast) return;
+    const t = window.setTimeout(() => setGameModeToast(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [gameModeToast]);
+
+  // Auto-reset dismissed health alerts once metrics return to safe levels
+  useEffect(() => {
+    if (!settings || !telemetry) return;
+    if (
+      dismissedGpuAlert &&
+      telemetry.gpuTempC != null &&
+      telemetry.gpuTempC <= settings.alertGpuTempC - 8
+    ) {
+      setDismissedGpuAlert(false);
+    }
+    const sysDisk = telemetry.disks.find((d) =>
+      d.mountPoint.toUpperCase().startsWith('C:'),
+    );
+    if (
+      dismissedDiskAlert &&
+      sysDisk &&
+      sysDisk.freeGb >= settings.alertLowDiskGb + 3
+    ) {
+      setDismissedDiskAlert(false);
+    }
+  }, [telemetry, settings, dismissedGpuAlert, dismissedDiskAlert]);
+
+  // Rescan installed apps only after queue finishes so winget list never collides with winget install
+  useEffect(() => {
+    if (activeJob || appQueue.length > 0 || !needsAppRescanRef.current) return;
+    needsAppRescanRef.current = false;
+    const timer = window.setTimeout(() => {
+      api
+        .scanInstalledAndUpdates()
+        .then((list) => {
+          const map: Record<string, AppStatusInfo> = {};
+          for (const s of list) map[s.id] = s;
+          setAppStatuses(map);
+        })
+        .catch(() => {});
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [activeJob, appQueue.length]);
 
   // Sequential App Hub queue runner (prevents parallel Windows Installer conflicts)
   useEffect(() => {
@@ -269,6 +337,7 @@ export function MainShell() {
   }, []);
 
   const handleInstallUpdate = useCallback(async () => {
+    if (selfUpdating) return;
     setUpdateErr(null);
     setSelfUpdating({
       stage: 'checking',
@@ -303,6 +372,7 @@ export function MainShell() {
       {/* Custom Frameless Titlebar */}
       <header
         onMouseDown={(e) => {
+          if (e.button !== 0) return;
           if ((e.target as HTMLElement).closest('button')) return;
           api.windowControls.startDragging();
         }}
@@ -382,22 +452,8 @@ export function MainShell() {
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = tab === item.id;
-              const gpuOverheat =
-    (settings?.healthAlertsEnabled ?? true) &&
-    !dismissedGpuAlert &&
-    telemetry?.gpuTempC != null &&
-    telemetry.gpuTempC >= (settings?.alertGpuTempC ?? 85);
 
-  const systemDisk = telemetry?.disks.find((d) =>
-    d.mountPoint.toUpperCase().startsWith('C:'),
-  );
-  const lowDiskSpace =
-    (settings?.healthAlertsEnabled ?? true) &&
-    !dismissedDiskAlert &&
-    systemDisk != null &&
-    systemDisk.freeGb <= (settings?.alertLowDiskGb ?? 15);
-
-  return (
+              return (
                 <button
                   key={item.id}
                   onClick={() => setTab(item.id)}
@@ -537,6 +593,12 @@ export function MainShell() {
             />
           )}
           {tab === 'monitor' && <MonitorPage telemetry={telemetry} />}
+          {(tab === 'cleaner' || tab === 'tools' || tab === 'settings') &&
+            !settings && (
+              <div className="flex h-full items-center justify-center text-xs text-zinc-400">
+                Загрузка параметров...
+              </div>
+            )}
           {tab === 'cleaner' && settings && (
             <CleanerPage
               settings={settings}
@@ -606,6 +668,24 @@ export function MainShell() {
               </>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Game Mode Summary Toast */}
+      {gameModeToast && (
+        <div className="fixed bottom-5 right-5 z-30 flex max-w-sm items-center gap-2.5 rounded-2xl border border-violet-500/40 bg-[#120F1C]/95 px-4 py-3 text-xs text-zinc-100 shadow-2xl backdrop-blur-md">
+          <Flame
+            className={`h-4 w-4 shrink-0 ${
+              gameModeToast.active ? 'text-rose-400' : 'text-emerald-400'
+            }`}
+          />
+          <span className="leading-snug">{gameModeToast.text}</span>
+          <button
+            onClick={() => setGameModeToast(null)}
+            className="ml-1 rounded p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 

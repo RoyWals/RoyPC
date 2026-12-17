@@ -15,16 +15,23 @@ use winreg::RegKey;
 static ACTIVE_CHILD_PID: Lazy<Mutex<Option<u32>>> = Lazy::new(|| Mutex::new(None));
 static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+fn kill_process_tree(pid: u32) {
+    let _ = silent_command("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .status();
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    if let Some(p) = sys.process(sysinfo::Pid::from_u32(pid)) {
+        let _ = p.kill();
+    }
+}
+
 #[tauri::command]
 pub fn cancel_active_app_action() {
     CANCEL_REQUESTED.store(true, Ordering::SeqCst);
     if let Ok(mut guard) = ACTIVE_CHILD_PID.lock() {
         if let Some(pid) = guard.take() {
-            let mut sys = sysinfo::System::new();
-            sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-            if let Some(p) = sys.process(sysinfo::Pid::from_u32(pid)) {
-                let _ = p.kill();
-            }
+            kill_process_tree(pid);
         }
     }
 }
@@ -132,7 +139,20 @@ fn is_network_blocked_error(msg: &str) -> bool {
         || lower.contains("could not resolve")
 }
 
+static CACHED_CATALOG: std::sync::OnceLock<tokio::sync::Mutex<Option<(Instant, CatalogPayload)>>> =
+    std::sync::OnceLock::new();
+
 async fn load_catalog_internal() -> CatalogPayload {
+    let cache = CACHED_CATALOG.get_or_init(|| tokio::sync::Mutex::new(None));
+    {
+        let guard = cache.lock().await;
+        if let Some((fetched_at, payload)) = guard.as_ref() {
+            if fetched_at.elapsed() < Duration::from_secs(600) {
+                return payload.clone();
+            }
+        }
+    }
+
     if let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
         .user_agent("RoyPC/1.0")
@@ -142,17 +162,25 @@ async fn load_catalog_internal() -> CatalogPayload {
             if resp.status().is_success() {
                 if let Ok(parsed) = resp.json::<CatalogPayload>().await {
                     if !parsed.apps.is_empty() {
+                        let mut guard = cache.lock().await;
+                        *guard = Some((Instant::now(), parsed.clone()));
                         return parsed;
                     }
                 }
             }
         }
     }
-    serde_json::from_str::<CatalogPayload>(EMBEDDED_CATALOG).unwrap_or(CatalogPayload {
+    let fallback = serde_json::from_str::<CatalogPayload>(EMBEDDED_CATALOG).unwrap_or(CatalogPayload {
         version: 1,
         updated_at: "2026-12-16".to_string(),
         apps: Vec::new(),
-    })
+    });
+    let mut guard = cache.lock().await;
+    if let Some((_, prev)) = guard.as_ref() {
+        return prev.clone();
+    }
+    *guard = Some((Instant::now(), fallback.clone()));
+    fallback
 }
 
 #[tauri::command]
@@ -182,7 +210,11 @@ fn scan_registry_installed() -> Vec<(String, Option<String>)> {
             for sub_name in key.enum_keys().flatten() {
                 if let Ok(sub) = key.open_subkey_with_flags(&sub_name, KEY_READ) {
                     if let Ok(display_name) = sub.get_value::<String, _>("DisplayName") {
-                        let ver = sub.get_value::<String, _>("DisplayVersion").ok();
+                        let ver = sub
+                            .get_value::<String, _>("DisplayVersion")
+                            .ok()
+                            .map(|v| v.trim().to_string())
+                            .filter(|v| !v.is_empty());
                         found.push((display_name.trim().to_string(), ver));
                     }
                 }
@@ -218,8 +250,21 @@ fn parse_winget_table(
                     .map(|canon| (i, canon.clone()))
             }) {
                 let name = cols[..id_pos].join(" ");
-                let ver = cols.get(id_pos + 1).copied().unwrap_or("").to_string();
-                let avail = cols.get(id_pos + 2).copied().unwrap_or("").to_string();
+                let (ver, avail) = if matches!(cols.get(id_pos + 1).copied(), Some("<") | Some(">")) {
+                    let v = format!(
+                        "{} {}",
+                        cols.get(id_pos + 1).copied().unwrap_or(""),
+                        cols.get(id_pos + 2).copied().unwrap_or("")
+                    )
+                    .trim()
+                    .to_string();
+                    let a = cols.get(id_pos + 3).copied().unwrap_or("").to_string();
+                    (v, a)
+                } else {
+                    let v = cols.get(id_pos + 1).copied().unwrap_or("").to_string();
+                    let a = cols.get(id_pos + 2).copied().unwrap_or("").to_string();
+                    (v, a)
+                };
                 rows.push((name, canonical, ver, avail));
             }
         }
@@ -233,8 +278,18 @@ fn matches_detect_name(reg_name: &str, pattern: &str) -> bool {
     if pat.is_empty() {
         return false;
     }
+    for noise in ["redistributable", "runtime", "sdk", "driver"] {
+        if hay.contains(noise) && !pat.contains(noise) {
+            return false;
+        }
+    }
     if hay == pat {
         return true;
+    }
+    if pat.chars().count() <= 4 {
+        return hay.starts_with(&format!("{pat} "))
+            || hay.starts_with(&format!("{pat}-"))
+            || hay.starts_with(&format!("{pat}("));
     }
     let bytes = hay.as_bytes();
     let pat_len = pat.len();
@@ -247,7 +302,12 @@ fn matches_detect_name(reg_name: &str, pattern: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        start = abs + 1;
+        let step = hay[abs..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(1);
+        start = abs + step;
     }
     false
 }
@@ -255,9 +315,11 @@ fn matches_detect_name(reg_name: &str, pattern: &str) -> bool {
 fn normalize_semver(raw: &str) -> Option<semver::Version> {
     let cleaned = raw
         .trim()
+        .trim_start_matches('<')
+        .trim()
         .trim_start_matches("desktop-")
         .trim_start_matches('v')
-        .split(['-', '+'])
+        .split([' ', '(', '-', '+'])
         .next()
         .unwrap_or("");
     if let Ok(v) = semver::Version::parse(cleaned) {
@@ -266,6 +328,9 @@ fn normalize_semver(raw: &str) -> Option<semver::Version> {
     let parts: Vec<&str> = cleaned.split('.').collect();
     if parts.len() == 2 {
         return semver::Version::parse(&format!("{}.{}.0", parts[0], parts[1])).ok();
+    }
+    if parts.len() >= 4 {
+        return semver::Version::parse(&format!("{}.{}.{}", parts[0], parts[1], parts[2])).ok();
     }
     None
 }
@@ -296,6 +361,42 @@ async fn fetch_github_latest_tag(repo: &str, tag_prefix: Option<&str>) -> Option
     }
 }
 
+fn run_winget_capture(args: &[&str], timeout_secs: u64) -> String {
+    let Ok(mut child) = silent_command("winget")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return String::new();
+    };
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout {
+            let _ = out.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    });
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_process_tree(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Err(_) => break,
+        }
+    }
+    reader.join().unwrap_or_default()
+}
+
 #[tauri::command]
 pub async fn scan_installed_and_updates() -> Vec<AppStatusInfo> {
     let catalog = load_catalog_internal().await;
@@ -314,23 +415,19 @@ pub async fn scan_installed_and_updates() -> Vec<AppStatusInfo> {
         .unwrap_or_default();
 
     let winget_list_out = tokio::task::spawn_blocking(|| {
-        silent_command("winget")
-            .args(["list", "--accept-source-agreements", "--disable-interactivity"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default()
+        run_winget_capture(
+            &["list", "--accept-source-agreements", "--disable-interactivity"],
+            35,
+        )
     })
     .await
     .unwrap_or_default();
 
     let winget_upgrade_out = tokio::task::spawn_blocking(|| {
-        silent_command("winget")
-            .args(["upgrade", "--accept-source-agreements", "--disable-interactivity"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default()
+        run_winget_capture(
+            &["upgrade", "--accept-source-agreements", "--disable-interactivity"],
+            35,
+        )
     })
     .await
     .unwrap_or_default();
@@ -476,8 +573,26 @@ async fn download_file_with_progress(
         ));
     }
 
+    let safe_name: String = filename_hint
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("installer.exe")
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let safe_name = if safe_name.trim().is_empty() {
+        "installer.exe".to_string()
+    } else {
+        safe_name
+    };
     let total = resp.content_length();
-    let dest = std::env::temp_dir().join("RoyPC_Downloads").join(filename_hint);
+    let dest = std::env::temp_dir().join("RoyPC_Downloads").join(&safe_name);
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -490,20 +605,33 @@ async fn download_file_with_progress(
     let mut last_pct: u8 = 0;
 
     while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| {
-            let msg = e.to_string();
-            let vpn = is_network_blocked_error(&msg);
-            (
-                if vpn {
-                    "Соединение прервалось при загрузке — возможно, нужен VPN.".to_string()
-                } else {
-                    format!("Ошибка при скачивании: {msg}")
-                },
-                vpn,
-            )
-        })?;
-        file.write_all(&bytes)
-            .map_err(|e| (format!("Ошибка записи файла: {e}"), false))?;
+        if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+            drop(file);
+            let _ = std::fs::remove_file(&dest);
+            return Err(("Операция отменена.".to_string(), false));
+        }
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&dest);
+                let msg = e.to_string();
+                let vpn = is_network_blocked_error(&msg);
+                return Err((
+                    if vpn {
+                        "Соединение прервалось при загрузке — возможно, нужен VPN.".to_string()
+                    } else {
+                        format!("Ошибка при скачивании: {msg}")
+                    },
+                    vpn,
+                ));
+            }
+        };
+        if let Err(e) = file.write_all(&bytes) {
+            drop(file);
+            let _ = std::fs::remove_file(&dest);
+            return Err((format!("Ошибка записи файла: {e}"), false));
+        }
         downloaded += bytes.len() as u64;
         if let Some(t) = total {
             if t > 0 {
@@ -524,6 +652,7 @@ async fn download_file_with_progress(
         }
     }
 
+    drop(file);
     Ok(dest)
 }
 
@@ -725,13 +854,18 @@ async fn run_winget_action(
         let mut last_stage = "working";
         let mut timed_out = false;
 
+        let mut cancelled = false;
+
         loop {
             if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+                cancelled = true;
+                kill_process_tree(pid);
                 let _ = child.kill();
                 break;
             }
             if start.elapsed() > Duration::from_secs(600) {
                 timed_out = true;
+                kill_process_tree(pid);
                 let _ = child.kill();
                 break;
             }
@@ -828,35 +962,46 @@ async fn run_winget_action(
             }
         }
 
-        let status = child.wait();
-        let out_str = stdout_handle.join().unwrap_or_default();
-        let err_str = stderr_handle.join().unwrap_or_default();
-
         if let Ok(mut guard) = ACTIVE_CHILD_PID.lock() {
             if *guard == Some(pid) {
                 *guard = None;
             }
         }
 
-        if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+        if cancelled {
+            let _ = child.try_wait();
             return Err(("Операция отменена.".to_string(), false));
         }
         if timed_out {
+            let _ = child.try_wait();
             return Err((
                 "Время ожидания истекло (10 мин). Попробуйте повторить позже.".to_string(),
                 false,
             ));
         }
 
+        let status = child.wait();
+        let out_str = stdout_handle.join().unwrap_or_default();
+        let err_str = stderr_handle.join().unwrap_or_default();
+
         match status {
             Ok(st) if st.success() => Ok(()),
             _ => {
                 let combined = format!("{out_str}\n{err_str}");
+                let lower = combined.to_lowercase();
+                if act != "uninstall"
+                    && (lower.contains("no applicable update found")
+                        || lower.contains("no newer package versions")
+                        || lower.contains("already installed")
+                        || lower.contains("уже установлен")
+                        || lower.contains("более новая версия")
+                        || lower.contains("обновления не найдены"))
+                {
+                    return Ok(());
+                }
                 let vpn = is_network_blocked_error(&combined);
                 let friendly = if vpn {
                     "Не удалось подключиться к серверу загрузки — возможно, нужен VPN.".to_string()
-                } else if combined.contains("No applicable update found") {
-                    "Уже установлена актуальная версия.".to_string()
                 } else {
                     format!("{verb} не завершилось. Попробуйте ещё раз или закройте программу перед действием.")
                 };
@@ -893,6 +1038,8 @@ pub async fn install_app(app: AppHandle, app_id: String) -> Result<(), String> {
             return run_winget_action(&app, &item.id, &wid, "install").await;
         }
     }
+
+    CANCEL_REQUESTED.store(false, Ordering::SeqCst);
 
     emit_progress(
         &app,
@@ -946,71 +1093,182 @@ pub async fn install_app(app: AppHandle, app_id: String) -> Result<(), String> {
     let app_id_dir = item.id.clone();
     let installer_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
         use std::io::Read;
-        let mut header = [0u8; 2];
+        let mut header = [0u8; 4];
+        let mut valid_magic = false;
         if let Ok(mut f) = std::fs::File::open(&file_path) {
-            if f.read_exact(&mut header).is_ok() && &header == b"PK" {
-                let extract_dir = std::env::temp_dir()
-                    .join("RoyPC_Downloads")
-                    .join(&app_id_dir);
-                let _ = std::fs::create_dir_all(&extract_dir);
-                let file = std::fs::File::open(&file_path)
-                    .map_err(|e| format!("Не удалось открыть архив: {e}"))?;
-                let mut archive = zip::ZipArchive::new(file)
-                    .map_err(|e| format!("Не удалось распаковать архив: {e}"))?;
-                let mut found_exe: Option<PathBuf> = None;
-                for i in 0..archive.len() {
-                    let mut entry = archive
-                        .by_index(i)
-                        .map_err(|e| format!("Ошибка чтения архива: {e}"))?;
-                    let Some(enclosed) = entry.enclosed_name() else {
-                        continue;
-                    };
-                    let out_path = extract_dir.join(enclosed);
-                    if entry.is_dir() {
-                        let _ = std::fs::create_dir_all(&out_path);
-                    } else {
-                        if let Some(p) = out_path.parent() {
-                            let _ = std::fs::create_dir_all(p);
-                        }
-                        let mut outfile = std::fs::File::create(&out_path)
-                            .map_err(|e| format!("Ошибка распаковки файла: {e}"))?;
-                        std::io::copy(&mut entry, &mut outfile)
-                            .map_err(|e| format!("Ошибка копирования файла: {e}"))?;
-                        if out_path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.eq_ignore_ascii_case("exe"))
-                            .unwrap_or(false)
-                            && found_exe.is_none()
-                        {
-                            found_exe = Some(out_path);
+            if let Ok(n) = f.read(&mut header) {
+                if n >= 2 && &header[..2] == b"PK" {
+                    let extract_dir = std::env::temp_dir()
+                        .join("RoyPC_Downloads")
+                        .join(&app_id_dir);
+                    let _ = std::fs::remove_dir_all(&extract_dir);
+                    let _ = std::fs::create_dir_all(&extract_dir);
+                    let file = std::fs::File::open(&file_path)
+                        .map_err(|e| format!("Не удалось открыть архив: {e}"))?;
+                    let mut archive = zip::ZipArchive::new(file)
+                        .map_err(|e| format!("Не удалось распаковать архив: {e}"))?;
+                    let mut exe_candidates: Vec<PathBuf> = Vec::new();
+                    for i in 0..archive.len() {
+                        let mut entry = archive
+                            .by_index(i)
+                            .map_err(|e| format!("Ошибка чтения архива: {e}"))?;
+                        let Some(enclosed) = entry.enclosed_name() else {
+                            continue;
+                        };
+                        let out_path = extract_dir.join(enclosed);
+                        if entry.is_dir() {
+                            let _ = std::fs::create_dir_all(&out_path);
+                        } else {
+                            if let Some(p) = out_path.parent() {
+                                let _ = std::fs::create_dir_all(p);
+                            }
+                            let mut outfile = std::fs::File::create(&out_path)
+                                .map_err(|e| format!("Ошибка распаковки файла: {e}"))?;
+                            std::io::copy(&mut entry, &mut outfile)
+                                .map_err(|e| format!("Ошибка копирования файла: {e}"))?;
+                            if out_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| e.eq_ignore_ascii_case("exe"))
+                                .unwrap_or(false)
+                            {
+                                exe_candidates.push(out_path);
+                            }
                         }
                     }
+                    exe_candidates.sort_by_key(|p| {
+                        let name = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_lowercase();
+                        let prio = if name.contains("setup") || name.contains("install") {
+                            0usize
+                        } else if name.contains("unins") || name.contains("crash") || name.contains("update") {
+                            2usize
+                        } else {
+                            1usize
+                        };
+                        (prio, p.components().count())
+                    });
+                    return exe_candidates.into_iter().next().ok_or_else(|| {
+                        "В скачанном архиве не найден установщик (.exe).".to_string()
+                    });
+                } else if (n >= 2 && &header[..2] == b"MZ")
+                    || (n == 4 && header == [0xD0, 0xCF, 0x11, 0xE0])
+                {
+                    valid_magic = true;
                 }
-                return found_exe.ok_or_else(|| {
-                    "В скачанном архиве не найден установщик (.exe).".to_string()
-                });
             }
+        }
+        if !valid_magic {
+            return Err("Скачанный файл повреждён или не является установщиком.".to_string());
         }
         Ok(file_path)
     })
     .await
     .map_err(|e| format!("Ошибка подготовки установщика: {e}"))??;
 
-    let status = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(&installer_path).status()
+    let exec_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            use windows::core::PCWSTR;
+            use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+            use windows::Win32::System::Threading::{
+                GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+            };
+            use windows::Win32::UI::Shell::{
+                ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+            let verb: Vec<u16> = "open\0".encode_utf16().collect();
+            let file: Vec<u16> = installer_path
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let dir_vec: Option<Vec<u16>> = installer_path.parent().map(|p| {
+                p.to_string_lossy()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect()
+            });
+
+            let mut info = SHELLEXECUTEINFOW {
+                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
+                lpVerb: PCWSTR(verb.as_ptr()),
+                lpFile: PCWSTR(file.as_ptr()),
+                lpDirectory: dir_vec
+                    .as_ref()
+                    .map(|v| PCWSTR(v.as_ptr()))
+                    .unwrap_or(PCWSTR::null()),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+
+            if unsafe { ShellExecuteExW(&mut info) }.is_err() {
+                return Err("Не удалось запустить установщик.".to_string());
+            }
+
+            if !info.hProcess.is_invalid() && !info.hProcess.0.is_null() {
+                let start = Instant::now();
+                loop {
+                    if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+                        unsafe {
+                            let _ = TerminateProcess(info.hProcess, 1);
+                            let _ = CloseHandle(info.hProcess);
+                        }
+                        return Err("Операция отменена.".to_string());
+                    }
+                    if start.elapsed() > Duration::from_secs(600) {
+                        unsafe {
+                            let _ = CloseHandle(info.hProcess);
+                        }
+                        return Err("Время ожидания установщика истекло.".to_string());
+                    }
+                    let wait = unsafe { WaitForSingleObject(info.hProcess, 200) };
+                    if wait == WAIT_OBJECT_0 {
+                        let mut code = 0u32;
+                        unsafe {
+                            let _ = GetExitCodeProcess(info.hProcess, &mut code);
+                            let _ = CloseHandle(info.hProcess);
+                        }
+                        return if code == 0 {
+                            Ok(())
+                        } else {
+                            Err("Установщик завершился с ошибкой или был отменён.".to_string())
+                        };
+                    }
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let st = std::process::Command::new(&installer_path)
+                .status()
+                .map_err(|e| format!("Не удалось запустить установщик: {e}"))?;
+            if st.success() {
+                Ok(())
+            } else {
+                Err("Установщик завершился с ошибкой или был отменён.".to_string())
+            }
+        }
     })
     .await
-    .map_err(|e| format!("Ошибка запуска: {e}"))?
-    .map_err(|e| format!("Не удалось запустить установщик: {e}"))?;
+    .map_err(|e| format!("Ошибка запуска: {e}"))?;
 
-    if status.success() {
-        emit_progress(&app, &item.id, "done", Some(100), "Установлено!", None, false);
-        Ok(())
-    } else {
-        let msg = "Установщик завершился с ошибкой или был отменён.".to_string();
-        emit_progress(&app, &item.id, "error", None, &msg, Some(msg.clone()), false);
-        Err(msg)
+    match exec_res {
+        Ok(()) => {
+            emit_progress(&app, &item.id, "done", Some(100), "Установлено!", None, false);
+            Ok(())
+        }
+        Err(msg) => {
+            emit_progress(&app, &item.id, "error", None, &msg, Some(msg.clone()), false);
+            Err(msg)
+        }
     }
 }
 
@@ -1043,6 +1301,48 @@ pub async fn update_all_apps(app: AppHandle, app_ids: Vec<String>) -> Result<u32
     Ok(updated)
 }
 
+fn find_registry_uninstall_cmd(detect_names: &[String]) -> Option<String> {
+    let paths = [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+    ];
+    for (root, path) in paths {
+        if let Ok(key) = RegKey::predef(root).open_subkey_with_flags(path, KEY_READ) {
+            for sub_name in key.enum_keys().flatten() {
+                if let Ok(sub) = key.open_subkey_with_flags(&sub_name, KEY_READ) {
+                    if let Ok(display_name) = sub.get_value::<String, _>("DisplayName") {
+                        if detect_names.iter().any(|p| matches_detect_name(&display_name, p)) {
+                            if let Ok(quiet) = sub.get_value::<String, _>("QuietUninstallString") {
+                                let q = quiet.trim().to_string();
+                                if !q.is_empty() {
+                                    return Some(q);
+                                }
+                            }
+                            if let Ok(uninst) = sub.get_value::<String, _>("UninstallString") {
+                                let u = uninst.trim().to_string();
+                                if !u.is_empty() {
+                                    return Some(u);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 #[tauri::command]
 pub async fn uninstall_app(app: AppHandle, app_id: String) -> Result<(), String> {
     let catalog = load_catalog_internal().await;
@@ -1056,7 +1356,8 @@ pub async fn uninstall_app(app: AppHandle, app_id: String) -> Result<(), String>
         return run_winget_action(&app, &item.id, &wid, "uninstall").await;
     }
 
-    // Fallback: try winget uninstall by name
+    // Fallback: registry QuietUninstallString/UninstallString first, then cancellable winget uninstall
+    CANCEL_REQUESTED.store(false, Ordering::SeqCst);
     emit_progress(
         &app,
         &item.id,
@@ -1067,8 +1368,90 @@ pub async fn uninstall_app(app: AppHandle, app_id: String) -> Result<(), String>
         false,
     );
     let name = item.name.clone();
-    let out = tokio::task::spawn_blocking(move || {
-        silent_command("winget")
+    let detect_names = item.detect_names.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let reg_cmd = find_registry_uninstall_cmd(&detect_names);
+        #[cfg(windows)]
+        if let Some(cmd_str) = reg_cmd {
+            use windows::core::PCWSTR;
+            use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+            use windows::Win32::System::Threading::{
+                GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+            };
+            use windows::Win32::UI::Shell::{
+                ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+            let (exe_str, args_opt) = crate::games::split_command_line(&cmd_str);
+            let verb: Vec<u16> = "open\0".encode_utf16().collect();
+            let file: Vec<u16> = exe_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let params_vec: Option<Vec<u16>> = args_opt.map(|a| {
+                a.encode_utf16().chain(std::iter::once(0)).collect()
+            });
+            let dir_vec: Option<Vec<u16>> = std::path::Path::new(exe_str).parent().map(|p| {
+                p.to_string_lossy()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect()
+            });
+
+            let mut info = SHELLEXECUTEINFOW {
+                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
+                lpVerb: PCWSTR(verb.as_ptr()),
+                lpFile: PCWSTR(file.as_ptr()),
+                lpParameters: params_vec
+                    .as_ref()
+                    .map(|v| PCWSTR(v.as_ptr()))
+                    .unwrap_or(PCWSTR::null()),
+                lpDirectory: dir_vec
+                    .as_ref()
+                    .map(|v| PCWSTR(v.as_ptr()))
+                    .unwrap_or(PCWSTR::null()),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+
+            if unsafe { ShellExecuteExW(&mut info) }.is_err() {
+                return Err("Не удалось запустить удаление программы.".to_string());
+            }
+
+            if !info.hProcess.is_invalid() && !info.hProcess.0.is_null() {
+                let start = Instant::now();
+                loop {
+                    if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+                        unsafe {
+                            let _ = TerminateProcess(info.hProcess, 1);
+                            let _ = CloseHandle(info.hProcess);
+                        }
+                        return Err("Операция отменена.".to_string());
+                    }
+                    if start.elapsed() > Duration::from_secs(300) {
+                        unsafe {
+                            let _ = CloseHandle(info.hProcess);
+                        }
+                        return Err("Время ожидания удаления истекло.".to_string());
+                    }
+                    let wait = unsafe { WaitForSingleObject(info.hProcess, 200) };
+                    if wait == WAIT_OBJECT_0 {
+                        let mut code = 0u32;
+                        unsafe {
+                            let _ = GetExitCodeProcess(info.hProcess, &mut code);
+                            let _ = CloseHandle(info.hProcess);
+                        }
+                        return if code == 0 {
+                            Ok(())
+                        } else {
+                            Err("Откройте «Параметры Windows → Приложения» для завершения удаления этой программы.".to_string())
+                        };
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let mut child = silent_command("winget")
             .args([
                 "uninstall",
                 "--name",
@@ -1076,19 +1459,76 @@ pub async fn uninstall_app(app: AppHandle, app_id: String) -> Result<(), String>
                 "--silent",
                 "--disable-interactivity",
             ])
-            .output()
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить удаление: {e}"))?;
+
+        let pid = child.id();
+        if let Ok(mut guard) = ACTIVE_CHILD_PID.lock() {
+            *guard = Some(pid);
+        }
+
+        let start = Instant::now();
+        let mut cancelled = false;
+        let mut timed_out = false;
+        let mut exited_ok = false;
+
+        loop {
+            if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+                cancelled = true;
+                kill_process_tree(pid);
+                let _ = child.kill();
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(300) {
+                timed_out = true;
+                kill_process_tree(pid);
+                let _ = child.kill();
+                break;
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    exited_ok = st.success();
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(180)),
+                Err(_) => break,
+            }
+        }
+
+        if let Ok(mut guard) = ACTIVE_CHILD_PID.lock() {
+            if *guard == Some(pid) {
+                *guard = None;
+            }
+        }
+
+        if cancelled {
+            let _ = child.try_wait();
+            return Err("Операция отменена.".to_string());
+        }
+        if timed_out {
+            let _ = child.try_wait();
+            return Err("Время ожидания удаления истекло.".to_string());
+        }
+        if exited_ok {
+            Ok(())
+        } else {
+            Err("Откройте «Параметры Windows → Приложения» для завершения удаления этой программы.".to_string())
+        }
     })
     .await
-    .map_err(|e| format!("Ошибка: {e}"))?
-    .map_err(|e| format!("Не удалось запустить удаление: {e}"))?;
+    .map_err(|e| format!("Ошибка: {e}"))?;
 
-    if out.status.success() {
-        emit_progress(&app, &item.id, "done", Some(100), "Удалено!", None, false);
-        Ok(())
-    } else {
-        let msg = "Откройте «Параметры Windows → Приложения» для завершения удаления этой программы.".to_string();
-        emit_progress(&app, &item.id, "error", None, &msg, Some(msg.clone()), false);
-        Err(msg)
+    match res {
+        Ok(()) => {
+            emit_progress(&app, &item.id, "done", Some(100), "Удалено!", None, false);
+            Ok(())
+        }
+        Err(msg) => {
+            emit_progress(&app, &item.id, "error", None, &msg, Some(msg.clone()), false);
+            Err(msg)
+        }
     }
 }
 
@@ -1101,4 +1541,59 @@ pub fn open_downloads_folder() -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Не удалось открыть папку загрузок: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_detect_name_handles_cyrillic_non_boundary_without_panic() {
+        assert!(!matches_detect_name("Яндекс БраузерBeta", "Яндекс Браузер"));
+        assert!(matches_detect_name("Яндекс Браузер (64-bit)", "Яндекс Браузер"));
+    }
+
+    #[test]
+    fn parse_winget_table_handles_lt_version_prefix() {
+        let sample = "\
+Имя                      ИД              Версия     Доступно   Источник
+------------------------------------------------------------------------
+Happ - Proxy Utility     Happ.Happ       < 4.5.2    4.8.17     winget
+Google Chrome            Google.Chrome   159.0.1    159.0.2    winget
+";
+        let mut known = HashMap::new();
+        known.insert("happ.happ".to_string(), "happ.happ".to_string());
+        known.insert("google.chrome".to_string(), "google.chrome".to_string());
+        let rows = parse_winget_table(sample, &known);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1, "happ.happ");
+        assert_eq!(rows[0].2, "< 4.5.2");
+        assert_eq!(rows[0].3, "4.8.17");
+        assert_eq!(rows[1].2, "159.0.1");
+        assert_eq!(rows[1].3, "159.0.2");
+    }
+
+    #[test]
+    fn normalize_semver_handles_parens_and_four_parts() {
+        assert_eq!(
+            normalize_semver("1.2.3 (610)"),
+            Some(semver::Version::new(1, 2, 3))
+        );
+        assert_eq!(
+            normalize_semver("10.4.2.99"),
+            Some(semver::Version::new(10, 4, 2))
+        );
+        assert_eq!(
+            normalize_semver("< 4.5.2"),
+            Some(semver::Version::new(4, 5, 2))
+        );
+    }
+
+    #[test]
+    fn matches_detect_name_guards_short_and_redistributables() {
+        assert!(!matches_detect_name("Microsoft Visual C++ 2022 Redistributable", "Visual"));
+        assert!(!matches_detect_name("Adobe Acrobat Pro", "obs"));
+        assert!(matches_detect_name("OBS Studio", "obs"));
+        assert!(matches_detect_name("DirectX End-User Runtime", "DirectX End-User Runtime"));
+    }
 }

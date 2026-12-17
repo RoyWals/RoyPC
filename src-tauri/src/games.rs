@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
 use winreg::RegKey;
 
@@ -100,6 +100,7 @@ pub struct GameLibraryResponse {
 
 static CACHED_LIBRARY: Lazy<Mutex<Option<GameLibraryResponse>>> =
     Lazy::new(|| Mutex::new(None));
+static USER_DATA_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
 fn library_path() -> PathBuf {
     let base = std::env::var("APPDATA")
@@ -125,6 +126,13 @@ fn save_user_data_to_disk(data: &LibraryUserData) -> Result<(), String> {
     }
     let json =
         serde_json::to_string_pretty(data).map_err(|e| format!("Ошибка сериализации: {e}"))?;
+    let tmp_path = path.with_extension("json.tmp");
+    if fs::write(&tmp_path, &json).is_ok() {
+        if fs::rename(&tmp_path, &path).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp_path);
+    }
     fs::write(&path, json).map_err(|e| format!("Не удалось сохранить библиотеку: {e}"))?;
     Ok(())
 }
@@ -141,7 +149,7 @@ fn extract_vdf_value(line: &str, key: &str) -> Option<String> {
     }
     let inner = &rest[1..];
     let end = inner.rfind('"')?;
-    Some(inner[..end].replace("\\\\", "\\"))
+    Some(inner[..end].replace("\\\\", "\\").replace("\\\"", "\""))
 }
 
 fn find_steam_root() -> Option<PathBuf> {
@@ -167,7 +175,10 @@ fn detect_steam_id_from_vdf(steam_root: &Path) -> Option<String> {
     let vdf_path = steam_root.join("config").join("loginusers.vdf");
     let raw = fs::read_to_string(&vdf_path).ok()?;
     let mut current_id: Option<String> = None;
+    let mut current_ts: u64 = 0;
     let mut first_id: Option<String> = None;
+    let mut best_ts_id: Option<String> = None;
+    let mut best_ts: u64 = 0;
     let mut is_most_recent = false;
 
     for line in raw.lines() {
@@ -175,26 +186,41 @@ fn detect_steam_id_from_vdf(steam_root: &Path) -> Option<String> {
         if trimmed.starts_with('"') && trimmed.ends_with('"') && !trimmed.contains('\t') {
             let candidate = trimmed.trim_matches('"');
             if candidate.len() == 17 && candidate.chars().all(|c| c.is_ascii_digit()) {
-                if current_id.is_some() && is_most_recent {
-                    return current_id;
+                if let Some(ref cid) = current_id {
+                    if is_most_recent {
+                        return Some(cid.clone());
+                    }
+                    if current_ts >= best_ts && current_ts > 0 {
+                        best_ts = current_ts;
+                        best_ts_id = Some(cid.clone());
+                    }
                 }
                 if first_id.is_none() {
                     first_id = Some(candidate.to_string());
                 }
                 current_id = Some(candidate.to_string());
+                current_ts = 0;
                 is_most_recent = false;
             }
         } else if let Some(val) = extract_vdf_value(trimmed, "MostRecent") {
             if val == "1" {
                 is_most_recent = true;
             }
+        } else if let Some(val) = extract_vdf_value(trimmed, "Timestamp") {
+            if let Ok(ts) = val.parse::<u64>() {
+                current_ts = ts;
+            }
         }
     }
-    if is_most_recent && current_id.is_some() {
-        current_id
-    } else {
-        first_id
+    if let Some(ref cid) = current_id {
+        if is_most_recent {
+            return Some(cid.clone());
+        }
+        if current_ts >= best_ts && current_ts > 0 {
+            best_ts_id = Some(cid.clone());
+        }
     }
+    best_ts_id.or(first_id)
 }
 
 fn scan_steam_installed(steam_root: &Path) -> Vec<GameItem> {
@@ -234,6 +260,7 @@ fn scan_steam_installed(steam_root: &Path) -> Vec<GameItem> {
             let mut appid: Option<String> = None;
             let mut name: Option<String> = None;
             let mut size_bytes: Option<u64> = None;
+            let mut state_flags: Option<u64> = None;
             for line in content.lines() {
                 if appid.is_none() {
                     appid = extract_vdf_value(line, "appid");
@@ -244,6 +271,16 @@ fn scan_steam_installed(steam_root: &Path) -> Vec<GameItem> {
                 if size_bytes.is_none() {
                     size_bytes =
                         extract_vdf_value(line, "SizeOnDisk").and_then(|s| s.parse::<u64>().ok());
+                }
+                if state_flags.is_none() {
+                    state_flags =
+                        extract_vdf_value(line, "StateFlags").and_then(|s| s.parse::<u64>().ok());
+                }
+            }
+
+            if let Some(flags) = state_flags {
+                if (flags & 4) == 0 {
+                    continue;
                 }
             }
 
@@ -298,19 +335,61 @@ fn extract_xml_tag(block: &str, tag: &str) -> Option<String> {
         .and_then(|s| s.strip_suffix("]]>"))
         .unwrap_or(inner)
         .trim();
-    Some(cleaned.to_string())
+    let decoded = cleaned
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">");
+    Some(decoded)
+}
+
+fn build_steam_games_xml_url(profile_input: &str) -> Option<String> {
+    let mut trimmed = profile_input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    trimmed = trimmed.strip_prefix("www.").unwrap_or(trimmed);
+    trimmed = trimmed.trim_end_matches('/');
+
+    if trimmed.chars().all(|c| c.is_ascii_digit()) && trimmed.len() == 17 {
+        return Some(format!(
+            "https://steamcommunity.com/profiles/{trimmed}/games/?tab=all&xml=1"
+        ));
+    }
+
+    if let Some(idx) = trimmed.to_lowercase().find("steamcommunity.com/") {
+        let after = &trimmed[idx + "steamcommunity.com/".len()..];
+        let mut parts = after.split(['/', '?', '#']).filter(|s| !s.is_empty());
+        if let (Some(kind), Some(ident)) = (parts.next(), parts.next()) {
+            let kind_l = kind.to_lowercase();
+            if kind_l == "profiles" || kind_l == "id" {
+                return Some(format!(
+                    "https://steamcommunity.com/{kind_l}/{ident}/games/?tab=all&xml=1"
+                ));
+            }
+        }
+    }
+
+    let ident = trimmed.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if ident.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "https://steamcommunity.com/id/{ident}/games/?tab=all&xml=1"
+        ))
+    }
 }
 
 async fn fetch_steam_owned_games(
     profile_input: &str,
 ) -> (Vec<(String, String, Option<f32>)>, bool) {
-    let trimmed = profile_input.trim().trim_end_matches('/');
-    let url = if trimmed.chars().all(|c| c.is_ascii_digit()) && trimmed.len() == 17 {
-        format!("https://steamcommunity.com/profiles/{trimmed}/games/?tab=all&xml=1")
-    } else if trimmed.contains("steamcommunity.com/") {
-        format!("{trimmed}/games/?tab=all&xml=1")
-    } else {
-        format!("https://steamcommunity.com/id/{trimmed}/games/?tab=all&xml=1")
+    let Some(url) = build_steam_games_xml_url(profile_input) else {
+        return (Vec::new(), false);
     };
 
     let Ok(client) = reqwest::Client::builder()
@@ -332,7 +411,11 @@ async fn fetch_steam_owned_games(
     };
 
     if !body.contains("<games>") {
-        let is_private = body.contains("<error>") || body.contains("private");
+        let lower = body.to_lowercase();
+        let is_private = lower.contains("this profile is private")
+            || lower.contains("профиль скрыт")
+            || lower.contains("game details")
+            || (lower.contains("<error>") && lower.contains("private"));
         return (Vec::new(), is_private);
     }
 
@@ -365,18 +448,30 @@ struct EpicManifest {
     app_name: Option<String>,
     main_game_app_name: Option<String>,
     install_size: Option<u64>,
+    launch_executable: Option<String>,
     #[serde(rename = "bIsIncompleteInstall")]
     b_is_incomplete_install: Option<bool>,
 }
 
+static EPIC_LAUNCH_EXES: Lazy<Mutex<HashMap<String, String>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
 fn scan_epic_installed() -> Vec<GameItem> {
-    let manifests_dir = PathBuf::from(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests");
+    let program_data = std::env::var("PROGRAMDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"));
+    let manifests_dir = program_data
+        .join("Epic")
+        .join("EpicGamesLauncher")
+        .join("Data")
+        .join("Manifests");
     let Ok(entries) = fs::read_dir(&manifests_dir) else {
         return Vec::new();
     };
 
     let mut games = Vec::new();
     let mut seen = HashSet::new();
+    let mut exe_map: HashMap<String, String> = HashMap::new();
 
     for entry in entries.flatten() {
         if entry.path().extension().and_then(|e| e.to_str()) != Some("item") {
@@ -403,8 +498,21 @@ fn scan_epic_installed() -> Vec<GameItem> {
             continue;
         }
 
+        let gid = format!("epic-{app_name}");
+        if let Some(ref lexe) = m.launch_executable {
+            if let Some(fname) = Path::new(lexe)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_lowercase())
+            {
+                if !fname.is_empty() {
+                    exe_map.insert(gid.clone(), fname);
+                }
+            }
+        }
+
         games.push(GameItem {
-            id: format!("epic-{app_name}"),
+            id: gid,
             name: display_name,
             platform: "epic".to_string(),
             installed: true,
@@ -419,6 +527,10 @@ fn scan_epic_installed() -> Vec<GameItem> {
             minecraft_clients: Vec::new(),
             default_minecraft_id: None,
         });
+    }
+
+    if let Ok(mut guard) = EPIC_LAUNCH_EXES.lock() {
+        *guard = exe_map;
     }
 
     games
@@ -485,11 +597,16 @@ fn scan_battlenet_installed() -> Vec<GameItem> {
             }
 
             let uninstall_str = sub.get_value::<String, _>("UninstallString").ok();
-            let slug = clean_name
+            let slug: String = clean_name
                 .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
+                .filter(|c| c.is_alphanumeric())
                 .collect::<String>()
                 .to_lowercase();
+            let slug = if slug.is_empty() {
+                format!("{:x}", clean_name.len())
+            } else {
+                slug
+            };
 
             games.push(GameItem {
                 id: format!("bnet-{slug}"),
@@ -517,6 +634,9 @@ fn find_matching_in_dir(dir: &Path, keywords: &[&str], max_depth: usize) -> Opti
     if !dir.exists() {
         return None;
     }
+    #[cfg(windows)]
+    use std::os::windows::fs::MetadataExt;
+
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
     while let Some((cur, depth)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&cur) else {
@@ -524,9 +644,22 @@ fn find_matching_in_dir(dir: &Path, keywords: &[&str], max_depth: usize) -> Opti
         };
         for entry in entries.flatten() {
             let p = entry.path();
-            let Ok(meta) = entry.metadata() else {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
                 continue;
             };
+            let is_reparse = {
+                #[cfg(windows)]
+                {
+                    meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0
+                }
+                #[cfg(not(windows))]
+                {
+                    meta.file_type().is_symlink()
+                }
+            };
+            if is_reparse {
+                continue;
+            }
             if meta.is_dir() {
                 if depth < max_depth {
                     stack.push((p, depth + 1));
@@ -545,7 +678,13 @@ fn find_matching_in_dir(dir: &Path, keywords: &[&str], max_depth: usize) -> Opti
                     .and_then(|n| n.to_str())
                     .unwrap_or("")
                     .to_lowercase();
-                if fname.contains("uninstall") || fname.contains("unins") {
+                if fname.contains("uninstall")
+                    || fname.contains("unins")
+                    || fname.contains("setup")
+                    || fname.contains("installer")
+                    || fname.contains("install")
+                    || fname.contains("updater")
+                {
                     continue;
                 }
                 if keywords.iter().any(|k| fname.contains(k)) {
@@ -900,12 +1039,18 @@ pub async fn scan_game_library() -> GameLibraryResponse {
     all_games.extend(epic_games);
     all_games.extend(bnet_games);
 
+    let latest_user_data = {
+        let _lock = USER_DATA_LOCK.lock().ok();
+        load_user_data()
+    };
+
     // Apply locally tracked playtime hours for non-Steam games (or Steam fallback)
     for g in &mut all_games {
         if g.playtime_hours.is_none() {
-            if let Some(&secs) = user_data.local_playtime_seconds.get(&g.id) {
-                if secs >= 60 {
-                    g.playtime_hours = Some((secs as f32 / 3600.0 * 10.0).round() / 10.0);
+            if let Some(&secs) = latest_user_data.local_playtime_seconds.get(&g.id) {
+                if secs >= 180 {
+                    let hrs = ((secs as f32 / 3600.0 * 10.0).round() / 10.0).max(0.1);
+                    g.playtime_hours = Some(hrs);
                 }
             }
         }
@@ -920,7 +1065,7 @@ pub async fn scan_game_library() -> GameLibraryResponse {
 
     let resp = GameLibraryResponse {
         games: all_games,
-        user_data,
+        user_data: latest_user_data,
         steam_detected_id,
         steam_profile_private,
     };
@@ -930,59 +1075,147 @@ pub async fn scan_game_library() -> GameLibraryResponse {
     resp
 }
 
-pub fn spawn_playtime_tracker() {
-    tauri::async_runtime::spawn(async move {
-        use sysinfo::{ProcessesToUpdate, System};
+static PENDING_PLAYTIME: Lazy<Mutex<HashMap<String, u64>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+pub fn flush_playtime_now() {
+    let drained: Vec<(String, u64)> = {
+        let Ok(mut pending) = PENDING_PLAYTIME.lock() else {
+            return;
+        };
+        if pending.is_empty() {
+            return;
+        }
+        pending.drain().collect()
+    };
+    if let Ok(_lock) = USER_DATA_LOCK.lock() {
+        let mut data = load_user_data();
+        for (id, secs) in drained {
+            let entry = data.local_playtime_seconds.entry(id).or_insert(0);
+            *entry = entry.saturating_add(secs);
+        }
+        let _ = save_user_data_to_disk(&data);
+        if let Ok(mut guard) = CACHED_LIBRARY.lock() {
+            if let Some(ref mut cached) = *guard {
+                cached.user_data.local_playtime_seconds = data.local_playtime_seconds.clone();
+            }
+        }
+    }
+}
+
+pub fn spawn_playtime_tracker(app: AppHandle) {
+    std::thread::spawn(move || {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
         let mut sys = System::new();
         let mut flush_ticks: u32 = 0;
-        let mut dirty = false;
+        let mut last_active_ids: HashSet<String> = HashSet::new();
 
         loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            sys.refresh_processes(ProcessesToUpdate::All, true);
+            std::thread::sleep(Duration::from_secs(30));
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing()
+                    .with_cmd(UpdateKind::OnlyIfNotSet)
+                    .with_exe(UpdateKind::OnlyIfNotSet),
+            );
 
-            let running_names: Vec<String> = sys
+            let proc_list: Vec<(String, String, String)> = sys
                 .processes()
                 .values()
-                .map(|p| p.name().to_string_lossy().to_lowercase())
+                .map(|p| {
+                    let name = p.name().to_string_lossy().to_lowercase();
+                    let cmd = p
+                        .cmd()
+                        .iter()
+                        .map(|s| s.to_string_lossy().to_lowercase())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let exe = p
+                        .exe()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_lowercase())
+                        .unwrap_or_default();
+                    (name, cmd, exe)
+                })
                 .collect();
 
-            let mut data = load_user_data();
+            let custom_games = {
+                let _lock = USER_DATA_LOCK.lock().ok();
+                load_user_data().custom_games
+            };
             let mut matched_ids: HashSet<String> = HashSet::new();
 
-            // Minecraft (Java / Cristalix / StreamCraft / GribLand / TLauncher / Prism / Modrinth)
-            let mc_keywords = [
-                "javaw.exe",
+            // Minecraft: count actual game JVMs/clients, not idle launchers or unrelated Java IDEs
+            let mc_cmd_markers = [
+                "minecraft",
+                "mojang",
+                "net.minecraft",
+                "fabric",
+                "forge",
+                "optifine",
                 "cristalix",
                 "streamcraft",
                 "gribland",
-                "tlauncher",
-                "prismlauncher",
-                "modrinth",
             ];
-            if running_names
-                .iter()
-                .any(|n| mc_keywords.iter().any(|k| n.contains(k)))
-            {
+            let mc_running = proc_list.iter().any(|(name, cmd, exe)| {
+                if name == "minecraft.windows.exe" {
+                    return true;
+                }
+                if name == "java.exe" || name == "javaw.exe" {
+                    return mc_cmd_markers
+                        .iter()
+                        .any(|m| cmd.contains(m) || (cmd.is_empty() && exe.contains(m)));
+                }
+                if (name.contains("cristalix")
+                    || name.contains("streamcraft")
+                    || name.contains("gribland"))
+                    && (cmd.contains("-jar")
+                        || cmd.contains(".jar")
+                        || cmd.contains("jvm")
+                        || (cmd.is_empty() && !exe.is_empty()))
+                {
+                    return true;
+                }
+                false
+            });
+            if mc_running {
                 matched_ids.insert("minecraft-hub".to_string());
             }
 
-            if running_names.iter().any(|n| n == "robloxplayerbeta.exe") {
+            if proc_list
+                .iter()
+                .any(|(n, _, _)| n == "robloxplayerbeta.exe")
+            {
                 matched_ids.insert("roblox-player".to_string());
             }
-            if running_names.iter().any(|n| n == "robloxstudiobeta.exe") {
+            if proc_list
+                .iter()
+                .any(|(n, _, _)| n == "robloxstudiobeta.exe")
+            {
                 matched_ids.insert("roblox-studio".to_string());
             }
 
-            for cg in &data.custom_games {
+            for cg in &custom_games {
                 if let Some(exe_name) = Path::new(&cg.exe_path)
                     .file_name()
                     .and_then(|s| s.to_str())
                     .map(|s| s.to_lowercase())
                 {
-                    if running_names.iter().any(|n| n == &exe_name) {
+                    if proc_list.iter().any(|(n, _, _)| n == &exe_name) {
                         matched_ids.insert(cg.id.clone());
                     }
+                }
+            }
+
+            // Match installed Epic games by LaunchExecutable first, then heuristic
+            let epic_exes = EPIC_LAUNCH_EXES
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            for (gid, exe_name) in &epic_exes {
+                if proc_list.iter().any(|(n, _, _)| n == exe_name) {
+                    matched_ids.insert(gid.clone());
                 }
             }
 
@@ -1000,7 +1233,7 @@ pub fn spawn_playtime_tracker() {
                             .collect::<String>()
                             .to_lowercase();
                         if clean.len() >= 4
-                            && running_names.iter().any(|n| {
+                            && proc_list.iter().any(|(n, _, _)| {
                                 let proc_clean = n
                                     .strip_suffix(".exe")
                                     .unwrap_or(n)
@@ -1016,23 +1249,27 @@ pub fn spawn_playtime_tracker() {
                 }
             }
 
-            if !matched_ids.is_empty() {
-                for id in matched_ids {
-                    let entry = data.local_playtime_seconds.entry(id).or_insert(0);
+            if let Ok(mut pending) = PENDING_PLAYTIME.lock() {
+                for id in &matched_ids {
+                    let entry = pending.entry(id.clone()).or_insert(0);
                     *entry = entry.saturating_add(30);
                 }
-                dirty = true;
             }
 
+            let exited_game = !last_active_ids.is_subset(&matched_ids);
+            last_active_ids = matched_ids;
             flush_ticks += 1;
-            if dirty && flush_ticks >= 4 {
+
+            let has_pending = PENDING_PLAYTIME
+                .lock()
+                .map(|p| !p.is_empty())
+                .unwrap_or(false);
+            if has_pending && (flush_ticks >= 4 || exited_game) {
                 flush_ticks = 0;
-                dirty = false;
-                let _ = save_user_data_to_disk(&data);
-                if let Ok(mut guard) = CACHED_LIBRARY.lock() {
-                    if let Some(ref mut cached) = *guard {
-                        cached.user_data.local_playtime_seconds =
-                            data.local_playtime_seconds.clone();
+                flush_playtime_now();
+                if let Ok(guard) = CACHED_LIBRARY.lock() {
+                    if let Some(ref cached) = *guard {
+                        let _ = app.emit("playtime-updated", &cached.user_data.local_playtime_seconds);
                     }
                 }
             }
@@ -1061,13 +1298,31 @@ fn shell_open_with_params(target: &str, params: Option<&str>) -> Result<(), Stri
         .map(|v| PCWSTR(v.as_ptr()))
         .unwrap_or(PCWSTR::null());
 
+    let dir_vec: Option<Vec<u16>> = if !target.contains("://") {
+        Path::new(target)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.exists())
+            .map(|p| {
+                p.to_string_lossy()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect()
+            })
+    } else {
+        None
+    };
+    let dir_ptr = dir_vec
+        .as_ref()
+        .map(|v| PCWSTR(v.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+
     let hinst = unsafe {
         ShellExecuteW(
             None,
             PCWSTR(verb.as_ptr()),
             PCWSTR(file.as_ptr()),
             args_ptr,
-            PCWSTR::null(),
+            dir_ptr,
             SW_SHOWNORMAL,
         )
     };
@@ -1083,22 +1338,31 @@ fn shell_open_target(target: &str) -> Result<(), String> {
     shell_open_with_params(target, None)
 }
 
-#[cfg(windows)]
-fn shell_open_command_line(raw: &str) -> Result<(), String> {
+pub(crate) fn split_command_line(raw: &str) -> (&str, Option<&str>) {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix('"') {
         if let Some(end_quote) = rest.find('"') {
             let exe = &rest[..end_quote];
             let args = rest[end_quote + 1..].trim();
-            return shell_open_with_params(exe, if args.is_empty() { None } else { Some(args) });
+            return (exe, if args.is_empty() { None } else { Some(args) });
         }
     }
-    if let Some(exe_idx) = trimmed.to_lowercase().find(".exe ") {
+    if let Some(exe_idx) = trimmed
+        .as_bytes()
+        .windows(5)
+        .position(|w| w.eq_ignore_ascii_case(b".exe "))
+    {
         let exe = &trimmed[..exe_idx + 4];
         let args = trimmed[exe_idx + 5..].trim();
-        return shell_open_with_params(exe, if args.is_empty() { None } else { Some(args) });
+        return (exe, if args.is_empty() { None } else { Some(args) });
     }
-    shell_open_with_params(trimmed, None)
+    (trimmed, None)
+}
+
+#[cfg(windows)]
+fn shell_open_command_line(raw: &str) -> Result<(), String> {
+    let (exe, args) = split_command_line(raw);
+    shell_open_with_params(exe, args)
 }
 
 #[cfg(not(windows))]
@@ -1145,7 +1409,14 @@ pub fn uninstall_library_game(platform: String, target: String) -> Result<(), St
 }
 
 #[tauri::command]
-pub fn save_library_user_data(data: LibraryUserData) -> Result<LibraryUserData, String> {
+pub fn save_library_user_data(mut data: LibraryUserData) -> Result<LibraryUserData, String> {
+    let _lock = USER_DATA_LOCK
+        .lock()
+        .map_err(|_| "Ошибка блокировки библиотеки".to_string())?;
+    let existing = load_user_data();
+    for (k, v) in existing.local_playtime_seconds {
+        data.local_playtime_seconds.entry(k).or_insert(v);
+    }
     save_user_data_to_disk(&data)?;
     if let Ok(mut guard) = CACHED_LIBRARY.lock() {
         if let Some(ref mut cached) = *guard {
@@ -1163,12 +1434,16 @@ pub fn get_favorite_games() -> Vec<GameItem> {
     let Some(ref lib) = *guard else {
         return Vec::new();
     };
-    lib.games
-        .iter()
-        .filter(|g| g.installed && lib.user_data.favorites.contains(&g.id))
-        .take(3)
-        .cloned()
-        .collect()
+    let mut out = Vec::new();
+    for fav_id in &lib.user_data.favorites {
+        if let Some(g) = lib.games.iter().find(|g| g.installed && &g.id == fav_id) {
+            out.push(g.clone());
+            if out.len() >= 5 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 #[tauri::command]
@@ -1177,4 +1452,50 @@ pub fn pick_exe_file() -> Option<String> {
         .add_filter("Игры и ярлыки", &["exe", "lnk"])
         .pick_file()
         .map(|p| p.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steam_url_normalization() {
+        assert_eq!(
+            build_steam_games_xml_url("76561198000000000").as_deref(),
+            Some("https://steamcommunity.com/profiles/76561198000000000/games/?tab=all&xml=1")
+        );
+        assert_eq!(
+            build_steam_games_xml_url("steamcommunity.com/id/roywals/games/?tab=all").as_deref(),
+            Some("https://steamcommunity.com/id/roywals/games/?tab=all&xml=1")
+        );
+        assert_eq!(
+            build_steam_games_xml_url("https://steamcommunity.com/profiles/76561198000000000/home").as_deref(),
+            Some("https://steamcommunity.com/profiles/76561198000000000/games/?tab=all&xml=1")
+        );
+    }
+
+    #[test]
+    fn command_line_split_is_utf8_safe() {
+        let (exe, args) = split_command_line(r#"C:\Игры\Overwatch\Agent.exe --uninstall --lang=ru"#);
+        assert_eq!(exe, r#"C:\Игры\Overwatch\Agent.exe"#);
+        assert_eq!(args, Some("--uninstall --lang=ru"));
+    }
+
+    #[test]
+    fn xml_tag_decodes_entities() {
+        let block = "<name><![CDATA[Tom Clancy&apos;s Rainbow &amp; Six]]></name>";
+        assert_eq!(
+            extract_xml_tag(block, "name").as_deref(),
+            Some("Tom Clancy's Rainbow & Six")
+        );
+    }
+
+    #[test]
+    fn vdf_value_unescapes_quotes_and_slashes() {
+        let line = "\t\"name\"\t\t\"Counter-Strike \\\"2\\\" \\\\ Global\"";
+        assert_eq!(
+            extract_vdf_value(line, "name").as_deref(),
+            Some("Counter-Strike \"2\" \\ Global")
+        );
+    }
 }

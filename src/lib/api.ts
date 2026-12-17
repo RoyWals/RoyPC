@@ -164,6 +164,8 @@ export interface StartupItem {
 export interface GameModeStatus {
   active: boolean;
   closedApps: string[];
+  powerSwitched?: boolean;
+  summary?: string;
 }
 
 export interface PingTargetResult {
@@ -230,6 +232,7 @@ export interface LibraryUserData {
   defaultMinecraftClientId?: string;
   steamProfileOverride?: string;
   autoGameModeOnLaunch: boolean;
+  localPlaytimeSeconds?: Record<string, number>;
 }
 
 export interface GameItem {
@@ -270,6 +273,7 @@ export interface ShutdownTimerState {
   lowSpeedSeconds: number;
   thresholdKbps: number;
   currentDownKbps: number;
+  shuttingDown?: boolean;
 }
 
 export interface DiskUsageEntry {
@@ -293,6 +297,8 @@ export const api = {
   getSettings: () => invoke<AppSettings>('get_settings'),
   saveSettings: (newSettings: AppSettings) =>
     invoke<AppSettings>('save_settings', { newSettings }),
+  setHotkeysPaused: (paused: boolean) =>
+    invoke<void>('set_hotkeys_paused', { paused }),
 
   getCatalog: () => invoke<CatalogPayload>('get_catalog'),
   scanInstalledAndUpdates: () =>
@@ -309,7 +315,7 @@ export const api = {
     try {
       return await getVersion();
     } catch {
-      return '1.1.0';
+      return '1.3.1';
     }
   },
 
@@ -376,6 +382,7 @@ export const api = {
   revealInExplorer: (path: string) =>
     invoke<void>('reveal_in_explorer', { path }),
 
+  showMainWindow: () => invoke<void>('show_main_window'),
   toggleMainWindow: () => invoke<void>('toggle_main_window'),
   toggleOverlayWindow: () => invoke<void>('toggle_overlay_window'),
   hideOverlayWindow: () => invoke<void>('hide_overlay_window'),
@@ -422,6 +429,14 @@ export const api = {
     cb: (s: ShutdownTimerState) => void,
   ): Promise<UnlistenFn> =>
     listen<ShutdownTimerState>('shutdown-timer-tick', (e) => cb(e.payload)),
+
+  onHudVisibilityChanged: (cb: (visible: boolean) => void): Promise<UnlistenFn> =>
+    listen<boolean>('hud-visibility-changed', (e) => cb(e.payload)),
+
+  onPlaytimeUpdated: (
+    cb: (map: Record<string, number>) => void,
+  ): Promise<UnlistenFn> =>
+    listen<Record<string, number>>('playtime-updated', (e) => cb(e.payload)),
 };
 
 export function formatBytes(bytes: number): string {

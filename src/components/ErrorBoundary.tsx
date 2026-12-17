@@ -1,4 +1,5 @@
 import { Component, ErrorInfo, ReactNode } from 'react';
+import { api } from '../lib/api';
 
 interface Props {
   children: ReactNode;
@@ -18,6 +19,7 @@ export class ErrorBoundary extends Component<Props, State> {
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error('RoyPC UI error:', error, info);
+    api.setHotkeysPaused(false).catch(() => {});
   }
 
   render() {

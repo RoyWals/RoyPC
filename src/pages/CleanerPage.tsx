@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Clock,
@@ -50,6 +50,8 @@ export function CleanerPage({
   const [analyzingDisk, setAnalyzingDisk] = useState(false);
   const [diskResult, setDiskResult] = useState<DiskAnalysisResult | null>(null);
   const [diskError, setDiskError] = useState<string | null>(null);
+  const scanReqRef = useRef(0);
+  const diskReqRef = useRef(0);
 
   const availableDrives = useMemo(() => {
     if (disks.length > 0) return disks.map((d) => d.mountPoint);
@@ -57,6 +59,7 @@ export function CleanerPage({
   }, [disks]);
 
   const scan = useCallback(async (days: number) => {
+    const reqId = ++scanReqRef.current;
     setScanning(true);
     setResult(null);
     try {
@@ -64,6 +67,7 @@ export function CleanerPage({
         api.scanCleaner(days),
         api.isElevated(),
       ]);
+      if (reqId !== scanReqRef.current) return;
       setCategories(cats);
       setIsAdmin(admin);
       const nextSel: Record<string, boolean> = {};
@@ -72,7 +76,9 @@ export function CleanerPage({
       }
       setSelected(nextSel);
     } finally {
-      setScanning(false);
+      if (reqId === scanReqRef.current) {
+        setScanning(false);
+      }
     }
   }, []);
 
@@ -107,15 +113,20 @@ export function CleanerPage({
   };
 
   const handleAnalyzeDisk = async (drive = selectedDrive) => {
+    const reqId = ++diskReqRef.current;
     setAnalyzingDisk(true);
     setDiskError(null);
     try {
       const res = await api.analyzeDiskUsage(drive);
+      if (reqId !== diskReqRef.current) return;
       setDiskResult(res);
     } catch (e) {
+      if (reqId !== diskReqRef.current) return;
       setDiskError(String(e));
     } finally {
-      setAnalyzingDisk(false);
+      if (reqId === diskReqRef.current) {
+        setAnalyzingDisk(false);
+      }
     }
   };
 

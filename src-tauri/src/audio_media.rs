@@ -24,8 +24,9 @@ mod win_audio {
     use sysinfo::{ProcessesToUpdate, System};
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     use windows::Win32::Media::Audio::{
-        eMultimedia, eRender, IAudioSessionControl2, IAudioSessionEnumerator,
-        IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+        eMultimedia, eRender, AudioSessionStateActive, AudioSessionStateExpired,
+        IAudioSessionControl2, IAudioSessionEnumerator, IAudioSessionManager2, IMMDeviceEnumerator,
+        ISimpleAudioVolume, MMDeviceEnumerator,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -36,19 +37,21 @@ mod win_audio {
     };
     use windows::core::Interface;
 
-    struct ComGuard;
+    struct ComGuard {
+        should_uninit: bool,
+    }
     impl ComGuard {
         fn new() -> Self {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
-            Self
+            let ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+            Self { should_uninit: ok }
         }
     }
     impl Drop for ComGuard {
         fn drop(&mut self) {
-            unsafe {
-                CoUninitialize();
+            if self.should_uninit {
+                unsafe {
+                    CoUninitialize();
+                }
             }
         }
     }
@@ -94,12 +97,17 @@ mod win_audio {
                 .map_err(|e| format!("Enumerator error: {e}"))?;
 
             let count = session_enum.GetCount().unwrap_or(0);
-            let mut merged: HashMap<u32, AudioSessionItem> = HashMap::new();
+            let mut merged: HashMap<u32, (bool, AudioSessionItem)> = HashMap::new();
 
             for i in 0..count {
                 let Ok(ctrl) = session_enum.GetSession(i) else {
                     continue;
                 };
+                let state = ctrl.GetState().ok();
+                if state == Some(AudioSessionStateExpired) {
+                    continue;
+                }
+                let is_active = state == Some(AudioSessionStateActive);
                 let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
                     continue;
                 };
@@ -119,15 +127,22 @@ mod win_audio {
                     .unwrap_or_else(|| "Приложение".to_string());
                 let display = clean_process_name(&raw_name);
 
-                merged.entry(pid).or_insert(AudioSessionItem {
+                let item = AudioSessionItem {
                     pid,
                     name: display,
                     volume: vol,
                     muted,
-                });
+                };
+                match merged.get(&pid) {
+                    Some((prev_active, _)) if *prev_active || !is_active => {}
+                    _ => {
+                        merged.insert(pid, (is_active, item));
+                    }
+                }
             }
 
-            let mut sessions: Vec<AudioSessionItem> = merged.into_values().collect();
+            let mut sessions: Vec<AudioSessionItem> =
+                merged.into_values().map(|(_, item)| item).collect();
             sessions.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
 
             Ok(AudioOverview {

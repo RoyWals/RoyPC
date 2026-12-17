@@ -1,9 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Position, State};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
+
+static HOTKEYS_PAUSED: AtomicBool = AtomicBool::new(false);
 
 fn default_true() -> bool {
     true
@@ -112,7 +115,9 @@ pub fn write_settings_to_disk(settings: &AppSettings) -> Result<(), String> {
     }
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("Ошибка сериализации настроек: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("Не удалось сохранить настройки: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &json).map_err(|e| format!("Не удалось сохранить настройки: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("Не удалось обновить файл настроек: {e}"))?;
     Ok(())
 }
 
@@ -146,14 +151,49 @@ pub fn apply_topmost_ex_style(win: &tauri::WebviewWindow, no_activate: bool) {
     }
 }
 
+#[cfg(windows)]
+fn target_monitor_for_overlay(win: &tauri::WebviewWindow) -> Option<tauri::Monitor> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, IsIconic};
+
+    let fg = unsafe { GetForegroundWindow() };
+    if !fg.0.is_null() && unsafe { !IsIconic(fg).as_bool() } {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(fg, &mut rect) }.is_ok() {
+            let cx = (rect.left + rect.right) / 2;
+            let cy = (rect.top + rect.bottom) / 2;
+            if let Ok(monitors) = win.available_monitors() {
+                for m in monitors {
+                    let mp = m.position();
+                    let ms = m.size();
+                    if cx >= mp.x
+                        && cx < mp.x + ms.width as i32
+                        && cy >= mp.y
+                        && cy < mp.y + ms.height as i32
+                    {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+    }
+    win.primary_monitor().ok().flatten()
+}
+
 pub fn position_overlay_window(app: &AppHandle, side: &str) {
     if let Some(win) = app.get_webview_window("overlay") {
-        if let Ok(Some(monitor)) = win.primary_monitor() {
+        #[cfg(windows)]
+        let monitor_opt = target_monitor_for_overlay(&win);
+        #[cfg(not(windows))]
+        let monitor_opt = win.primary_monitor().ok().flatten();
+
+        if let Some(monitor) = monitor_opt {
             let size = monitor.size();
             let pos = monitor.position();
             let scale = monitor.scale_factor();
-            let width = (390.0 * scale).round() as i32;
-            let height = ((size.height as f64).min(900.0 * scale).max(620.0 * scale)).round() as i32;
+            let width = ((390.0 * scale).min((size.width as f64) * 0.92)).round() as i32;
+            let max_h = (size.height as f64 - 24.0 * scale).max(320.0);
+            let height = (900.0 * scale).min(max_h).round() as i32;
             let y = pos.y + ((size.height as i32 - height) / 2);
             let x = if side == "right" {
                 pos.x + size.width as i32 - width
@@ -170,11 +210,16 @@ pub fn position_overlay_window(app: &AppHandle, side: &str) {
 
 pub fn position_hud_window(app: &AppHandle, corner: &str) {
     if let Some(win) = app.get_webview_window("hud") {
-        if let Ok(Some(monitor)) = win.primary_monitor() {
+        #[cfg(windows)]
+        let monitor_opt = target_monitor_for_overlay(&win);
+        #[cfg(not(windows))]
+        let monitor_opt = win.primary_monitor().ok().flatten();
+
+        if let Some(monitor) = monitor_opt {
             let size = monitor.size();
             let pos = monitor.position();
             let scale = monitor.scale_factor();
-            let width = (560.0 * scale).round() as u32;
+            let width = (620.0 * scale).round() as u32;
             let height = (48.0 * scale).round() as u32;
             let _ = win.set_size(tauri::PhysicalSize::new(width, height));
 
@@ -198,7 +243,11 @@ pub fn position_hud_window(app: &AppHandle, corner: &str) {
     }
 }
 
-pub fn register_hotkeys(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
+pub fn register_hotkeys_with_mode(
+    app: &AppHandle,
+    settings: &AppSettings,
+    best_effort: bool,
+) -> Result<(), String> {
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
 
@@ -209,28 +258,83 @@ pub fn register_hotkeys(app: &AppHandle, settings: &AppSettings) -> Result<(), S
         ("режима без рамок", settings.hotkey_borderless.as_str()),
     ];
 
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut parsed = Vec::new();
+
     for (label, combo) in pairs {
         let trimmed = combo.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let shortcut: Shortcut = trimmed
-            .parse()
-            .map_err(|_| format!("Некорректная комбинация клавиш для {label}: {trimmed}"))?;
-        gs.register(shortcut).map_err(|_| {
-            format!("Комбинация {trimmed} для {label} уже занята другой программой")
-        })?;
+        match trimmed.parse::<Shortcut>() {
+            Ok(sc) => {
+                if !seen_ids.insert(sc.id()) {
+                    if best_effort {
+                        continue;
+                    }
+                    return Err("Нельзя назначить одну и ту же комбинацию клавиш на два разных действия.".to_string());
+                }
+                parsed.push((label, trimmed, sc));
+            }
+            Err(_) => {
+                if !best_effort {
+                    return Err(format!("Некорректная комбинация клавиш для {label}: {trimmed}"));
+                }
+            }
+        }
+    }
+
+    for (label, trimmed, shortcut) in parsed {
+        if let Err(_) = gs.register(shortcut) {
+            if !best_effort {
+                return Err(format!(
+                    "Комбинация {trimmed} для {label} уже занята другой программой"
+                ));
+            }
+        }
     }
     Ok(())
 }
 
+pub fn register_hotkeys(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
+    register_hotkeys_with_mode(app, settings, false)
+}
+
+pub fn register_hotkeys_best_effort(app: &AppHandle, settings: &AppSettings) {
+    let _ = register_hotkeys_with_mode(app, settings, true);
+}
+
+pub fn resume_hotkeys_if_paused(app: &AppHandle) {
+    if HOTKEYS_PAUSED.swap(false, Ordering::SeqCst) {
+        if let Some(state) = app.try_state::<SettingsState>() {
+            if let Ok(cfg) = state.0.lock() {
+                register_hotkeys_best_effort(app, &cfg);
+            }
+        }
+    }
+}
+
 #[tauri::command]
-pub fn get_settings(state: State<'_, SettingsState>) -> AppSettings {
-    state
+pub fn set_hotkeys_paused(app: AppHandle, state: State<'_, SettingsState>, paused: bool) {
+    HOTKEYS_PAUSED.store(paused, Ordering::SeqCst);
+    if paused {
+        let _ = app.global_shortcut().unregister_all();
+    } else if let Ok(cfg) = state.0.lock() {
+        register_hotkeys_best_effort(&app, &cfg);
+    }
+}
+
+#[tauri::command]
+pub fn get_settings(app: AppHandle, state: State<'_, SettingsState>) -> AppSettings {
+    let mut cfg = state
         .0
         .lock()
         .map(|g| g.clone())
-        .unwrap_or_else(|_| AppSettings::default())
+        .unwrap_or_else(|_| AppSettings::default());
+    if let Ok(enabled) = app.autolaunch().is_enabled() {
+        cfg.start_with_windows = enabled;
+    }
+    cfg
 }
 
 #[tauri::command]
@@ -251,22 +355,34 @@ pub fn save_settings(
         || previous.hotkey_borderless != new_settings.hotkey_borderless
     {
         if let Err(err) = register_hotkeys(&app, &new_settings) {
-            let _ = register_hotkeys(&app, &previous);
+            register_hotkeys_best_effort(&app, &previous);
+            HOTKEYS_PAUSED.store(false, Ordering::SeqCst);
             return Err(err);
         }
+        HOTKEYS_PAUSED.store(false, Ordering::SeqCst);
+    } else {
+        resume_hotkeys_if_paused(&app);
     }
 
     if previous.start_with_windows != new_settings.start_with_windows {
         let autostart = app.autolaunch();
         if new_settings.start_with_windows {
-            let _ = autostart.enable();
+            autostart
+                .enable()
+                .map_err(|e| format!("Не удалось включить автозапуск Windows: {e}"))?;
         } else {
-            let _ = autostart.disable();
+            autostart
+                .disable()
+                .map_err(|e| format!("Не удалось отключить автозапуск Windows: {e}"))?;
         }
     }
 
-    position_overlay_window(&app, &new_settings.overlay_side);
-    position_hud_window(&app, &new_settings.hud_corner);
+    if previous.overlay_side != new_settings.overlay_side {
+        position_overlay_window(&app, &new_settings.overlay_side);
+    }
+    if previous.hud_corner != new_settings.hud_corner {
+        position_hud_window(&app, &new_settings.hud_corner);
+    }
 
     write_settings_to_disk(&new_settings)?;
     if let Ok(mut guard) = state.0.lock() {

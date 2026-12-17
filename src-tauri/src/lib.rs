@@ -8,14 +8,39 @@ mod telemetry;
 mod updater;
 
 use settings::{
-    load_settings_from_disk, position_hud_window, position_overlay_window, register_hotkeys,
-    AppSettings, SettingsState,
+    load_settings_from_disk, position_hud_window, position_overlay_window,
+    register_hotkeys_best_effort, AppSettings, SettingsState,
 };
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_global_shortcut::{Shortcut, ShortcutState};
+
+static HOTKEY_DEBOUNCE: OnceLock<Mutex<HashMap<u32, Instant>>> = OnceLock::new();
+
+pub fn cleanup_on_exit() {
+    games::flush_playtime_now();
+    system_tools::restore_game_mode_on_exit();
+}
+
+fn should_fire_shortcut(shortcut: &Shortcut) -> bool {
+    let map = HOTKEY_DEBOUNCE.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = map.lock() else {
+        return true;
+    };
+    let now = Instant::now();
+    let id = shortcut.id();
+    if let Some(last) = guard.get(&id) {
+        if now.duration_since(*last) < Duration::from_millis(250) {
+            return false;
+        }
+    }
+    guard.insert(id, now);
+    true
+}
 
 struct StartedMinimizedState(pub bool);
 
@@ -24,11 +49,20 @@ fn was_started_minimized(state: State<'_, StartedMinimizedState>) -> bool {
     state.0
 }
 
+pub fn show_main(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
 pub fn toggle_main(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let visible = win.is_visible().unwrap_or(false);
         let minimized = win.is_minimized().unwrap_or(false);
-        if visible && !minimized {
+        let focused = win.is_focused().unwrap_or(false);
+        if visible && !minimized && focused {
             let _ = win.hide();
         } else {
             let _ = win.unminimize();
@@ -61,6 +95,7 @@ pub fn toggle_hud(app: &AppHandle) {
         let visible = win.is_visible().unwrap_or(false);
         if visible {
             let _ = win.hide();
+            let _ = app.emit("hud-visibility-changed", false);
         } else {
             let corner = app
                 .try_state::<SettingsState>()
@@ -71,8 +106,14 @@ pub fn toggle_hud(app: &AppHandle) {
             let _ = win.set_ignore_cursor_events(true);
             #[cfg(windows)]
             settings::apply_topmost_ex_style(&win, true);
+            let _ = app.emit("hud-visibility-changed", true);
         }
     }
+}
+
+#[tauri::command]
+fn show_main_window(app: AppHandle) {
+    show_main(&app);
 }
 
 #[tauri::command]
@@ -121,6 +162,9 @@ fn matches_shortcut(pressed: &Shortcut, configured: &str) -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if std::env::args().any(|a| a == "--elevated-wait") {
+        std::thread::sleep(std::time::Duration::from_millis(650));
+    }
     let initial_settings = load_settings_from_disk();
     let silent_boot = std::env::args().any(|a| a == "--autostart")
         && initial_settings.start_minimized_on_autostart;
@@ -144,6 +188,9 @@ pub fn run() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
                     if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    if !should_fire_shortcut(shortcut) {
                         return;
                     }
                     let cfg: AppSettings = app
@@ -175,8 +222,8 @@ pub fn run() {
                 }
             }
 
-            // Register default/saved hotkeys
-            let _ = register_hotkeys(&handle, &initial_settings);
+            // Register default/saved hotkeys (best-effort so one conflict never blocks the others)
+            register_hotkeys_best_effort(&handle, &initial_settings);
             position_overlay_window(&handle, &initial_settings.overlay_side);
             position_hud_window(&handle, &initial_settings.hud_corner);
 
@@ -193,10 +240,13 @@ pub fn run() {
                 .tooltip("RoyPC — Центр управления")
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open" => toggle_main(app),
+                    "open" => show_main(app),
                     "overlay" => toggle_overlay(app),
                     "hud" => toggle_hud(app),
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        cleanup_on_exit();
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -226,23 +276,29 @@ pub fn run() {
                             .unwrap_or(true);
                         if minimize {
                             api.prevent_close();
+                            settings::resume_hotkeys_if_paused(&app_for_close);
                             if let Some(w) = app_for_close.get_webview_window("main") {
                                 let _ = w.hide();
                             }
+                        } else {
+                            cleanup_on_exit();
+                            app_for_close.exit(0);
                         }
                     }
                 });
             }
 
             // Start smart background telemetry loop & non-Steam playtime tracker
+            let handle_for_playtime = app.handle().clone();
             telemetry::spawn_telemetry_loop(handle);
-            games::spawn_playtime_tracker();
+            games::spawn_playtime_tracker(handle_for_playtime);
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             settings::get_settings,
             settings::save_settings,
+            settings::set_hotkeys_paused,
             telemetry::get_system_specs,
             telemetry::kill_process,
             apps::get_catalog,
@@ -286,6 +342,7 @@ pub fn run() {
             system_tools::cancel_shutdown_timer,
             updater::check_app_update,
             updater::install_app_update,
+            show_main_window,
             toggle_main_window,
             toggle_overlay_window,
             hide_overlay_window,

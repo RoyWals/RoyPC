@@ -11,9 +11,15 @@ export function HudWindow() {
       setTelemetry(snap);
     });
     const unlistenCfg = api.onSettingsUpdated(setSettings);
+    const unlistenVis = api.onHudVisibilityChanged((visible) => {
+      if (visible) {
+        api.getSettings().then(setSettings).catch(() => {});
+      }
+    });
     return () => {
       unlistenTel.then((u) => u());
       unlistenCfg.then((u) => u());
+      unlistenVis.then((u) => u());
     };
   }, []);
 

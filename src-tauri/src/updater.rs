@@ -3,7 +3,22 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_updater::UpdaterExt;
 
+const LATEST_JSON_URL: &str =
+    "https://github.com/RoyWals/RoyPC/releases/latest/download/latest.json";
 const GITHUB_LATEST_API: &str = "https://api.github.com/repos/RoyWals/RoyPC/releases/latest";
+
+#[derive(Deserialize)]
+struct LatestManifest {
+    version: String,
+    notes: Option<String>,
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    match (semver::Version::parse(latest), semver::Version::parse(current)) {
+        (Ok(lat), Ok(cur)) => lat > cur,
+        _ => latest != current && !latest.is_empty(),
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,10 +50,30 @@ pub async fn check_app_update() -> Result<AppUpdateInfo, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
-        .user_agent("RoyPC/1.0")
+        .user_agent("RoyPC/1.3")
         .build()
         .map_err(|e| format!("Ошибка сети: {e}"))?;
 
+    // Primary: latest.json has no 60 req/hr GitHub REST API rate limit
+    if let Ok(resp) = client.get(LATEST_JSON_URL).send().await {
+        if resp.status().is_success() {
+            if let Ok(manifest) = resp.json::<LatestManifest>().await {
+                let clean_latest = manifest.version.trim_start_matches('v').to_string();
+                let has_update = is_newer_version(&clean_latest, &current);
+                return Ok(AppUpdateInfo {
+                    has_update,
+                    current_version: current,
+                    latest_version: clean_latest.clone(),
+                    release_notes: manifest.notes.unwrap_or_default(),
+                    release_url: format!(
+                        "https://github.com/RoyWals/RoyPC/releases/tag/v{clean_latest}"
+                    ),
+                });
+            }
+        }
+    }
+
+    // Fallback: GitHub Releases API
     let resp = client
         .get(GITHUB_LATEST_API)
         .send()
@@ -65,13 +100,7 @@ pub async fn check_app_update() -> Result<AppUpdateInfo, String> {
         .map_err(|_| "Не удалось прочитать данные об обновлении.".to_string())?;
 
     let clean_latest = rel.tag_name.trim_start_matches('v').to_string();
-    let has_update = match (
-        semver::Version::parse(&clean_latest),
-        semver::Version::parse(&current),
-    ) {
-        (Ok(lat), Ok(cur)) => lat > cur,
-        _ => clean_latest != current && !clean_latest.is_empty(),
-    };
+    let has_update = is_newer_version(&clean_latest, &current);
 
     Ok(AppUpdateInfo {
         has_update,
@@ -147,5 +176,6 @@ pub async fn install_app_update(app: AppHandle) -> Result<(), String> {
         .await
         .map_err(|e| format!("Ошибка при обновлении: {e}"))?;
 
+    crate::cleanup_on_exit();
     app.restart();
 }
